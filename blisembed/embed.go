@@ -304,6 +304,14 @@ type Requirements struct {
 	MetricsSources []MetricsSource
 	// PrefixIndexes are the configuration's consumers of KV events, in configuration order.
 	PrefixIndexes []PrefixIndex
+	// ApproxPrefixIndexes are the configuration's approximate prefix indexes (llm-d's
+	// approx-prefix-cache-producer), in configuration order: the indexes that learn what an
+	// endpoint holds from the prompts routed to it rather than from its KV events. A host that
+	// rewrites prompts (a canonical token map, say) needs to remember a prompt for at least as long
+	// as these indexes can, or a returning conversation looks new to them. The index the router
+	// adds itself, when a plugin requires prefix match info from the default producer and no plugin
+	// bears that producer's name, comes last, marked Implicit.
+	ApproxPrefixIndexes []ApproxPrefixIndex
 	// Topology is what topology-aware routing reads from endpoint labels.
 	Topology Topology
 	// Disaggregates reports whether the configuration splits a request between a prefill
@@ -390,6 +398,27 @@ type PrefixIndex struct {
 	BlockSize int
 	// EngineType is the engine whose KV-event format the index reads ("vllm").
 	EngineType string
+}
+
+// ApproxPrefixIndex is what one approximate prefix index can remember, with the plugin's defaults
+// applied: how many entries it keeps per endpoint and how many tokens an entry covers.
+type ApproxPrefixIndex struct {
+	Name string
+	// Implicit is set on the index the router adds with its defaults when a plugin requires prefix
+	// match info from the default producer and no plugin bears that producer's name.
+	Implicit bool
+	// FollowsEndpoint reports that the index sizes itself from what endpoints publish (llm-d's
+	// autoTune): its entries for an endpoint are that endpoint's KV-cache block count, and its block
+	// is the prefix-match unit or cache block size of the request's first candidate endpoint, so one
+	// size for a pool of one engine type. EntriesPerEndpoint and BlockTokens apply when the endpoint
+	// states no block count or block size, and always when FollowsEndpoint is false.
+	FollowsEndpoint bool
+	// EntriesPerEndpoint is the entries the index keeps for one endpoint.
+	EntriesPerEndpoint int
+	// BlockTokens is the tokens one entry covers, at least MinBlockTokens.
+	BlockTokens int
+	// MinBlockTokens is the floor the index applies to any block size, configured or published.
+	MinBlockTokens int
 }
 
 // Topology is what topology-aware routing reads.

@@ -18,6 +18,7 @@ package embed
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ import (
 	contract "github.com/llm-d/llm-d-router/blisembed"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix"
 	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionid/constants"
 	filtersessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	scoresessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
@@ -134,6 +136,8 @@ type configDoc struct {
 	// parse as a list of plugins (no requirement but the flags' is then reported).
 	plugins   []pluginSpec
 	pluginsOK bool
+	// builtin is set when the document is empty: the router then runs its built-in configuration.
+	builtin bool
 	// topology is the document as topology-aware routing reads it, with the scheduling
 	// profiles; topologyOK is false when it does not parse so (no topology fact is reported).
 	topology   topologyDoc
@@ -156,6 +160,7 @@ func readConfig(raw []byte) configDoc {
 	if len(raw) == 0 || yaml.Unmarshal(raw, &plugins) == nil {
 		doc.plugins, doc.pluginsOK = plugins.Plugins, true
 	}
+	doc.builtin = len(raw) == 0
 	doc.topologyOK = yaml.Unmarshal(raw, &doc.topology) == nil
 	return doc
 }
@@ -192,6 +197,8 @@ func requirements(flags *parsedFlags, doc configDoc) contract.Requirements {
 			req.MetricsSources = append(req.MetricsSources, contract.MetricsSource{Name: p.name(), Path: cmp.Or(path, defaultMetricsPath)})
 		case "precise-prefix-cache-producer":
 			req.PrefixIndexes = append(req.PrefixIndexes, prefixIndexFacts(p.name(), p.Parameters))
+		case approximateprefix.ApproxPrefixCachePluginType:
+			req.ApproxPrefixIndexes = append(req.ApproxPrefixIndexes, approxIndexFacts(p.name(), p.Parameters))
 		case "disagg-profile-handler":
 			req.Disaggregates = true
 		case scoresessionaffinity.SessionAffinityType, filtersessionaffinity.SessionAffinityType, sessionidconstants.SessionIDProducerType:
@@ -202,6 +209,15 @@ func requirements(flags *parsedFlags, doc configDoc) contract.Requirements {
 		e := extractorFacts(extractorType, nil)
 		e.Implicit = true
 		req.Extractors = []contract.MetricsExtractor{e}
+	}
+	plugins := doc.plugins
+	if doc.builtin {
+		plugins = builtinPlugins
+	}
+	if implicitApproxIndex(plugins) { // the router adds its default approximate index
+		ix := approxIndexFacts(defaultPrefixProducer, nil)
+		ix.Implicit = true
+		req.ApproxPrefixIndexes = append(req.ApproxPrefixIndexes, ix)
 	}
 	return req
 }
@@ -253,6 +269,22 @@ func prefixIndexFacts(name string, params map[string]any) contract.PrefixIndex {
 		}
 	}
 	return ix
+}
+
+// approxIndexFacts is what an approximate prefix index can remember, from the plugin's own
+// defaults (approximateprefix.IndexShape). Parameters IndexShape refuses (a field the factory's
+// decoder refuses) leave the defaults in place; the router's loader refuses the document itself.
+func approxIndexFacts(name string, params map[string]any) contract.ApproxPrefixIndex {
+	raw, _ := json.Marshal(params)
+	if params == nil {
+		raw = nil
+	}
+	follows, entries, block, floor, err := approximateprefix.IndexShape(raw)
+	if err != nil {
+		follows, entries, block, floor, _ = approximateprefix.IndexShape(nil)
+	}
+	return contract.ApproxPrefixIndex{Name: name, FollowsEndpoint: follows, EntriesPerEndpoint: entries,
+		BlockTokens: block, MinBlockTokens: floor}
 }
 
 // sessionIdentityFacts are the places a session plugin reads the session identifier: one per
