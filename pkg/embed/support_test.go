@@ -235,10 +235,32 @@ func TestRequirements(t *testing.T) {
 		want  contract.Requirements
 	}{
 		{"defaults", nil, "", contract.Requirements{Extractors: []contract.MetricsExtractor{
-			{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}}}},
+			{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}},
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}}}},
 		{"inert flags", []string{"--tracing=true", "--ha-enable-leader-election"}, "", contract.Requirements{
-			InertFlags: []string{"--ha-enable-leader-election", "--tracing"},
-			Extractors: []contract.MetricsExtractor{{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}}}},
+			InertFlags:          []string{"--ha-enable-leader-election", "--tracing"},
+			Extractors:          []contract.MetricsExtractor{{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}},
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}}}},
+		{"approximate indexes, in configuration order", nil, `plugins:
+- type: approx-prefix-cache-producer
+  name: b
+  parameters:
+    autoTune: false
+    lruCapacityPerServer: 1000
+    blockSizeTokens: 128
+- type: approx-prefix-cache-producer
+  name: a
+  parameters:
+    blockSize: 256
+- type: prefix-cache-scorer
+`, contract.Requirements{
+			Extractors: []contract.MetricsExtractor{{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}},
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{
+				{Name: "b", EntriesPerEndpoint: 1000, BlockTokens: 128, MinBlockTokens: 64},
+				{Name: "a", FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 256, MinBlockTokens: 64},
+				{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64},
+			},
+		}},
 		{"extractor, source, index, topology, disagg", nil, `plugins:
 - type: core-metrics-extractor
   name: x
@@ -272,6 +294,8 @@ func TestRequirements(t *testing.T) {
 					Custom: []contract.CustomMetric{{Series: "vllm:a", Optional: true}, {Series: "vllm:b"}}}}}},
 			MetricsSources: []contract.MetricsSource{{Name: "metrics-data-source", Path: "/stats"}, {Name: "m2", Path: "/metrics"}},
 			PrefixIndexes:  []contract.PrefixIndex{{Name: "precise-prefix-cache-producer", BlockSize: 32, EngineType: "sglang"}},
+			// The handler names no decider, so it requires the default producer's match info.
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
 			Topology: contract.Topology{Requested: true, Extractors: []contract.TopologyExtractor{{Name: "topology-extractor",
 				Hostname: "kubernetes.io/hostname", Rack: "topology.kubernetes.io/rack", Zone: "example.com/zone", Region: "topology.kubernetes.io/region"}}},
 			Disaggregates: true,

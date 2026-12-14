@@ -308,7 +308,9 @@ type Requirements struct {
 	// approx-prefix-cache-producer), in configuration order: the indexes that learn what an
 	// endpoint holds from the prompts routed to it rather than from its KV events. A host that
 	// rewrites prompts (a canonical token map, say) needs to remember a prompt for at least as long
-	// as these indexes can, or a returning conversation looks new to them.
+	// as these indexes can, or a returning conversation looks new to them. The index the router
+	// adds itself, when a plugin requires prefix match info from the default producer and no plugin
+	// bears that producer's name, comes last, marked Implicit.
 	ApproxPrefixIndexes []ApproxPrefixIndex
 	// Topology is what topology-aware routing reads from endpoint labels.
 	Topology Topology
@@ -402,10 +404,14 @@ type PrefixIndex struct {
 // applied: how many entries it keeps per endpoint and how many tokens an entry covers.
 type ApproxPrefixIndex struct {
 	Name string
-	// FollowsEndpoint reports that the index sizes itself from each endpoint's published state
-	// (llm-d's autoTune): its entries per endpoint are the endpoint's KV-cache block count, and its
-	// block is the endpoint's prefix-match unit or cache block size, where the endpoint states one.
-	// EntriesPerEndpoint and BlockTokens apply where it does not.
+	// Implicit is set on the index the router adds with its defaults when a plugin requires prefix
+	// match info from the default producer and no plugin bears that producer's name.
+	Implicit bool
+	// FollowsEndpoint reports that the index sizes itself from what endpoints publish (llm-d's
+	// autoTune): its entries for an endpoint are that endpoint's KV-cache block count, and its block
+	// is the prefix-match unit or cache block size of the request's first candidate endpoint, so one
+	// size for a pool of one engine type. EntriesPerEndpoint and BlockTokens apply when the endpoint
+	// states no block count or block size, and always when FollowsEndpoint is false.
 	FollowsEndpoint bool
 	// EntriesPerEndpoint is the entries the index keeps for one endpoint.
 	EntriesPerEndpoint int

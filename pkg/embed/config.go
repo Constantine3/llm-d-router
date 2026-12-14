@@ -136,6 +136,8 @@ type configDoc struct {
 	// parse as a list of plugins (no requirement but the flags' is then reported).
 	plugins   []pluginSpec
 	pluginsOK bool
+	// builtin is set when the document is empty: the router then runs its built-in configuration.
+	builtin bool
 	// topology is the document as topology-aware routing reads it, with the scheduling
 	// profiles; topologyOK is false when it does not parse so (no topology fact is reported).
 	topology   topologyDoc
@@ -158,6 +160,7 @@ func readConfig(raw []byte) configDoc {
 	if len(raw) == 0 || yaml.Unmarshal(raw, &plugins) == nil {
 		doc.plugins, doc.pluginsOK = plugins.Plugins, true
 	}
+	doc.builtin = len(raw) == 0
 	doc.topologyOK = yaml.Unmarshal(raw, &doc.topology) == nil
 	return doc
 }
@@ -206,6 +209,15 @@ func requirements(flags *parsedFlags, doc configDoc) contract.Requirements {
 		e := extractorFacts(extractorType, nil)
 		e.Implicit = true
 		req.Extractors = []contract.MetricsExtractor{e}
+	}
+	plugins := doc.plugins
+	if doc.builtin {
+		plugins = builtinPlugins
+	}
+	if implicitApproxIndex(plugins) { // the router adds its default approximate index
+		ix := approxIndexFacts(defaultPrefixProducer, nil)
+		ix.Implicit = true
+		req.ApproxPrefixIndexes = append(req.ApproxPrefixIndexes, ix)
 	}
 	return req
 }
@@ -260,8 +272,8 @@ func prefixIndexFacts(name string, params map[string]any) contract.PrefixIndex {
 }
 
 // approxIndexFacts is what an approximate prefix index can remember, from the plugin's own
-// defaults (approximateprefix.IndexShape). Parameters the plugin's factory would refuse leave the
-// defaults in place: the router's loader reports them.
+// defaults (approximateprefix.IndexShape). Parameters IndexShape refuses (a field the factory's
+// decoder refuses) leave the defaults in place; the router's loader refuses the document itself.
 func approxIndexFacts(name string, params map[string]any) contract.ApproxPrefixIndex {
 	raw, _ := json.Marshal(params)
 	if params == nil {
