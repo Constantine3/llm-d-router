@@ -19,11 +19,11 @@ package disaggregatedsetrollout
 import (
 	"context"
 	"errors"
-	"math/rand/v2"
 	"sort"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -137,7 +137,7 @@ func (c *Screener) chooseRevision(
 	shares map[string]float64,
 ) (string, string, selectionSource) {
 	if len(shares) <= 1 {
-		for revision := range shares {
+		for revision := range shares { //blis:wallclock-ok at most one revision: map order cannot matter
 			return revision, revision, sourceSingle
 		}
 		return "", "", sourceSingle
@@ -148,19 +148,16 @@ func (c *Screener) chooseRevision(
 			return pickRendezvousRevision(withRoom, key)
 		}), source
 	}
-	// TODO(v1.1.0-hosting): draw from hosting.From(ctx).Rand(PluginType) and pass hosted to
-	// pickWeightedRevision, which sums with sortedTotal when hosted (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/screener.go:26,81,198,209-211).
-	// Restore hosted_pick_test.go (build-tagged out) with it.
-	draw := rand.Float64() //#nosec G404 -- traffic split across revisions, not security-sensitive
+	rt := hosting.From(ctx)
+	draw, hosted := rt.Rand(PluginType).Float64(), rt.Hosted()
 	if cached := c.cacheRevision(ctx, request, endpoints, shares); cached != "" {
 		return cached, c.overflowRevision(ctx, request, endpoints, shares, cached, func(withRoom map[string]float64) string {
-			return pickWeightedRevision(withRoom, draw)
+			return pickWeightedRevision(withRoom, draw, hosted)
 		}), sourceCache
 	}
-	drawn := pickWeightedRevision(shares, draw)
+	drawn := pickWeightedRevision(shares, draw, hosted)
 	return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
-		return pickWeightedRevision(withRoom, drawWithin(shares, drawn, draw))
+		return pickWeightedRevision(withRoom, drawWithin(shares, drawn, draw, hosted), hosted)
 	}), sourceRandom
 }
 
@@ -274,7 +271,7 @@ func revisionSumWeight(perRole map[string]int, required []string) (int, bool) {
 	return weight, true
 }
 
-func pickWeightedRevision(shares map[string]float64, draw float64) string {
+func pickWeightedRevision(shares map[string]float64, draw float64, hosted bool) string {
 	revisions := make([]string, 0, len(shares))
 	total := 0.0
 	for revision, share := range shares {
@@ -285,6 +282,9 @@ func pickWeightedRevision(shares map[string]float64, draw float64) string {
 		return ""
 	}
 	sort.Strings(revisions)
+	if hosted {
+		total = sortedTotal(shares, revisions)
+	}
 	if len(revisions) == 1 {
 		return revisions[0]
 	}

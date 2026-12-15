@@ -399,10 +399,10 @@ func TestRevisionModesCacheExpectedShares(t *testing.T) {
 
 func TestPickWeightedRevision(t *testing.T) {
 	shares := map[string]float64{"v1": 0.75, "v2": 0.25}
-	if got := pickWeightedRevision(shares, 0); got != "v1" {
+	if got := pickWeightedRevision(shares, 0, false); got != "v1" {
 		t.Fatalf("draw 0 selected %q, want v1", got)
 	}
-	if got := pickWeightedRevision(shares, 0.9); got != "v2" {
+	if got := pickWeightedRevision(shares, 0.9, false); got != "v2" {
 		t.Fatalf("draw 0.9 selected %q, want v2", got)
 	}
 }
