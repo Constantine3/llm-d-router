@@ -541,8 +541,9 @@ type Decision struct {
 	// Encoders encode its media, in the router's order; empty when none.
 	Encoders []string
 	// KVSource is the endpoint the router names as the source of the request's KV cache (the
-	// x-llm-d-kv-cache-source-host-port header p2p-source-producer sets), as "host:port"; "" when
-	// it names none. The serving endpoint's sidecar decides whether to pull from it.
+	// x-llm-d-kv-cache-source-host-port header p2p-source-producer sets), as "host:port", where
+	// port is the endpoint's KV-transfer (P2P connector) port, not its serving port; "" when it
+	// names none. The serving endpoint's sidecar decides whether to pull from it.
 	KVSource string
 	// Scores are the final scores of the endpoints the router scored, by address.
 	Scores map[string]float64

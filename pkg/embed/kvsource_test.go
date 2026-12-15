@@ -114,8 +114,8 @@ func newKVSourcePool(t *testing.T, prompt []int) *refPool {
 	return p
 }
 
-// TestKVSourceReachesTheDecision: p2p-source-producer's header names the endpoint holding the
-// prompt's blocks in its CPU tier, and the decision carries it as KVSource; the request is
+// TestKVSourceReachesTheDecision: p2p-source-producer's header names the P2P connector of the
+// endpoint holding the prompt's blocks in its CPU tier, and the decision carries it as KVSource; the request is
 // computed elsewhere. A prompt no endpoint caches names no source.
 func TestKVSourceReachesTheDecision(t *testing.T) {
 	prompt := longPrompt(3, 256)
@@ -124,8 +124,10 @@ func TestKVSourceReachesTheDecision(t *testing.T) {
 	if d.Endpoint != "10.0.0.2:8000" {
 		t.Fatalf("computed on %q, want 10.0.0.2:8000 (the queue scorer avoids the busy source)", d.Endpoint)
 	}
-	if d.KVSource != "10.0.0.1:8000" {
-		t.Errorf("KVSource = %q, want 10.0.0.1:8000", d.KVSource)
+	// v1.1.0 names the source's OffloadingConnector P2P port, rank 0's default 7777
+	// (p2psource/producer.go:683, p2pPort), not its serving port.
+	if d.KVSource != "10.0.0.1:7777" {
+		t.Errorf("KVSource = %q, want 10.0.0.1:7777", d.KVSource)
 	}
 	if d, _ := p.route(longPrompt(4, 256), false); d.KVSource != "" {
 		t.Errorf("an uncached prompt names KVSource %q, want none", d.KVSource)
