@@ -1284,3 +1284,83 @@ Gates (GOTOOLCHAIN=go1.27.4, at `fd3aa3c9`):
   `systemone-parser` "has not been audited" (area E); TestClassify_AllowList misses the drop
   reasons rejected-size-limit, rejected-over-quota, rejected-flow-limit (area E). D's two causes
   (SGLang lora case, precise-prefix zmqEndpoint refusal) no longer appear.
+
+## Integration 2b (area E and the items that need D and E)
+
+Commits on `upgrade/v1.1.0` after `6621cfc4`:
+
+- `8ccb5ca6` Merge area E: runner, pkg/embed and toolchain (area/E `b69223a8`)
+- `178b76f4` embed: key KV events by the index's pod identifier
+- `9f7d7f3d` embed: report the capacity tiers an auto-tuned approximate index follows
+- `96075e55` kvevents, preciseprefixcache: refuse a non-loopback zmqEndpoint when hosted
+- `4904dddc` embed: KVSource names the source's P2P connector port on v1.1.0
+- `957bcadf` embed: drop static-usage-limit-policy-type from the audited types
+- `dd68bd3b` embed: classify v1.1.0's admission sheds as Admission
+- `d155a84a` embed: render-rotation test sends text prompts
+- `5345c399` docs: round-robin rotates strictly per pool on v1.1.0; index names v1.1.0
+- `2cf61c9a` hosting-lint: baseline the off-path uses left after merging area E
+
+Conflicts: none textual. E's pkg/embed files (config.go, route.go, support.go and tests) are
+the ones D left alone (D edited kvevents.go and its two tests).
+
+Items that need D and E (each with a pkg/embed test that fails without it):
+
+- (a) `IngestKVEvents`, `ClearKVEvents` and `KVBlocks` map `Endpoint.Address` through
+  `srckvevents.PodIdentifier` (source.go:234), the key the hosted producer's lookups use
+  (preciseprefixcache/utils.go:32-34, shared branch). The two differed for IPv6 (`[ip]:port` against
+  `ip:port`). RankByHeader is always false hosted: SetEndpoint creates pods without the
+  data-parallel annotation (router.go:350), so datastore.podRanks gives one rank (datastore.go:626-628).
+  Test: TestKVEventsReachAnIPv6EndpointsDecision (without the fix both scores are 0).
+- (b) `ApproxPrefixIndex` gains `FollowsHBM` and `FollowsOffload`, from
+  `approximateprefix.IndexCapacityTiers`; the FollowsEndpoint doc states v1.1.0's sizing (the larger
+  covered tier, CacheNumBlocks*CacheBlockSize or KvCacheMaxTokenCapacity, over the router block;
+  makeserver, plugin.go:916-952). Test: TestApproxIndexFactsApplyThePluginsDefaults "hbm only",
+  "cpu only".
+- (c) Reachable before the fix: the hosted producer takes the shared branch
+  (preciseprefixcache/producer.go:254, `Hosted()`) and never calls `kvevents.NewPool`, whose check
+  refused the configuration. NewPool's concurrency and zmqEndpoint checks moved in place into
+  `checkConfig` (pool.go), exported as `kvevents.CheckConfig` (engine_key_hosted.go), and called on
+  the hosted branch when no kv-events-source is referenced. Test:
+  TestNonLoopbackZMQEndpointIsRefusedAsTheRouterRefusesIt. kvsource_test's configuration now sets
+  allowUntrustedPublishers, as E did for the other test configurations.
+
+Failures the merge exposed (they ran for the first time once E allowed systemone-parser):
+
+- TestKVSourceReachesTheDecision: v1.1.0 names the source's P2P connector port (7777 by default,
+  p2psource/producer.go:683). Expectation and the contract's KVSource doc updated.
+- TestAuditedAndRefusedTypesExist: v1.1.0's static usage limit policy reports
+  `static-usage-limit-policy` (usagelimitpolicy.go:70). Dropped the stale `-type` entry.
+- TestConformanceCatchesMisclassifiedUnavailable (admission part): v1.1.0 (#3517) gives the legacy
+  shed the rejected-saturated reason (admission.go:90). classify now maps rejected-saturated to
+  Saturated only when the message carries flow control's ErrQueueAtCapacity, else Admission.
+- TestTokenProducerEndpointDiscoveryRendersOnThePoolInRotation: v1.1.0 does not render a token-ID
+  completions prompt (tokenizer clientPromptTokenIDs). The render pool sends text prompts of decimal
+  token IDs, which renderEngines renders back to the same IDs; the checks are unchanged.
+
+Docs: README.blis.md "What round-robin does" says rotation is strict per pool in v1.1.0
+(picker/maxscore/picker.go:97-121, picker/common.go:78-105,118-137 at `16d145f3`).
+policies.json's router block says upstream_release v1.1.0, upstream_base `16d145f3`.
+
+Off-path baseline: E's 5 config-time entries were already baselined by F. Confirmed:
+runConfigWatcher runs only from setup and runWithFileDiscovery (runner.go:637,1552), which Embed
+(embed.go:72-116) never calls. Embed does reach parseConfigurationPhaseTwo (embed.go:93); its
+producerPhases walk only logs (runner.go:1018-1021). Line numbers in the comment updated. Four new
+entries, with reasons in the baseline: runner.go serveWithDrain AfterFunc (Run only), test_runner.go
+NewTestRunnerSetup (test harness), controller.go `go publisher.Run` (cross-replica syncer only,
+refused), scalar_samples.go FreshWithin (selective-kv-policy only, not audited).
+
+Gates (GOTOOLCHAIN=go1.27.4, at `2cf61c9a`):
+
+- `go build ./...`: pass. `go vet ./...`: pass.
+- `go run ./hack/hosting-lint`: pass, 509 direct uses in 561 files, all in the baseline, 0 stale.
+- `go run ./hack/hosting-lint -budget`: fails, 897 of 610 changed upstream lines in 79 files
+  (803 after D, so +94). The zmqEndpoint hook is 27 of them (pool.go 22, producer.go 5); the rest
+  is area E. Largest file now: cmd/epp/runner/runner.go 67. budget.txt's limit is unchanged.
+- `go test -race -count=1 ./... -skip TestSetBatchRetriedWriteKeepsCaches$`: 226 packages ok, 0 data
+  races. 4 packages fail on the environment only: test/coordinator/e2e (COORDINATOR_IMAGE unset),
+  test/e2e (no kind cluster), test/e2e/utils/standalone (helm chart dependency `router` not built),
+  test/integration/epp (no etcd at /usr/local/kubebuilder/bin).
+- `go test ./pkg/embed/... ./blisembed/... -timeout 15m`, TestConformance included: all ok, no hang
+  (pkg/embed 5.0 s; TestConformance 0.15 s).
+- TestDecisionReplay: pass, 126 states (minimum 100), 378 hosted decisions: 222 deterministic and
+  equal, 156 compared as a set.
