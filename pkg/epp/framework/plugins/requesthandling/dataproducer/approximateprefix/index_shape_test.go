@@ -85,3 +85,48 @@ func TestIndexShapeRefusesWhatTheFactoryDecoderRefuses(t *testing.T) {
 		t.Error("IndexShape accepted an unknown field")
 	}
 }
+
+// IndexCapacityTiers is the factory's tier choice: an endpoint that reports both tiers is sized from
+// the tiers IndexCapacityTiers names, as makeserver sizes it.
+func TestIndexCapacityTiersIsWhatTheFactoryBuilds(t *testing.T) {
+	for name, params := range map[string]string{
+		"defaults": "",
+		"hbm":      `{"capacityTiers": ["hbm"]}`,
+		"cpu":      `{"capacityTiers": ["cpu"]}`,
+		"both":     `{"capacityTiers": ["hbm", "cpu"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var dec *json.Decoder
+			if params != "" {
+				dec = plugin.StrictDecoder(json.RawMessage(params))
+			}
+			handle := plugin.NewEppHandle(context.Background(), nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+			built, err := ApproxPrefixCacheFactory("p", dec, handle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := built.(*dataProducer)
+			hbm, cpu, err := IndexCapacityTiers([]byte(params))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := fwkdl.NewMetrics()
+			m.CacheNumBlocks, m.CacheBlockSize = 100, 64 // 100 router blocks
+			m.KvCacheMaxTokenCapacity = 64 * 300         // 300 router blocks
+			ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "e"}}, m, fwkdl.NewAttributes())
+			want := p.config.LRUCapacityPerServer
+			switch {
+			case cpu:
+				want = 300
+			case hbm:
+				want = 100
+			}
+			if got := p.makeserver(ep).NumOfGPUBlocks; got != want {
+				t.Errorf("hbm=%v cpu=%v gives %d entries, makeserver gives %d", hbm, cpu, want, got)
+			}
+		})
+	}
+	if _, _, err := IndexCapacityTiers([]byte(`{"unknownField": 1}`)); err == nil {
+		t.Error("IndexCapacityTiers accepted an unknown field")
+	}
+}
