@@ -1236,3 +1236,51 @@ Gates (GOTOOLCHAIN=go1.27.4, at `5264f60d`):
 - Replay test (X4): all 21 cases fail when building the hosted router (`systemone-parser` not audited),
   so 0 hosted decisions are compared and the corpus check reports 21 states, want at least 100. It needs
   area E. Not forced to pass.
+
+## Integration 2a (area D)
+
+Commits on `upgrade/v1.1.0` after `902777da`:
+
+- `cb7380d6` Merge area D: kvevents, kvcache and prefix caches (area/D `5a7bd3a5`)
+- `fd3aa3c9` hosting-lint: drop the two preciseprefixcache entries area D cleared
+
+Conflicts:
+
+- No textual conflict. D's pkg/embed change (kvevents.go and two tests, SGLang lora_name) touches
+  files A, B and C did not edit; the base adds only `replay_test.go` there. D did not edit
+  `hack/hosting-lint/baseline.txt`.
+- Semantic, resolved in `fd3aa3c9`: 2 stale entries. D runs preciseprefixcache `New`'s
+  `indexer.Run` on the runtime (producer.go:252) and annotates `matchEndpointBlockKeys`' per-pod
+  sums in place (producer.go:550, 559). Removed both and updated the "Renamed from v1.0.0" comment.
+
+Off-path entries D reported:
+
+- The 6 ZMQ subscriber and subscriber manager entries are already in the baseline (area F, with
+  the reason "the hosted precise-prefix producer builds no SubscriberManager or ZMQ subscriber").
+  Confirmed: the only builders are preciseprefixcache/producer.go:272, reached only when
+  `shared` is false, and `shared` is true when `hosting.From(ctx).Hosted()` (producer.go:254);
+  and datalayer/source/kvevents/source.go:131 (`kv-events-source`), which is not in the audited
+  set, so pkg/embed/support.go:176 refuses it.
+- N5, approximateprefix/plugin.go:448 `importMu.TryLock`: hosting-lint has no rule for it, so there
+  is no entry to add. Off path: `mergeRemoteHashes` returns at plugin.go:431 unless `syncerActive`
+  (plugin.go:302), which needs `handle.CrossReplicaSyncer() != nil`. The handle gets it only from
+  config/loader/configloader.go:523 via a plugin implementing `CrossReplicaSyncer`: redis-syncer
+  (refused, support.go:152), p2p-syncer and local-syncer (not audited, support.go:176).
+
+Gates (GOTOOLCHAIN=go1.27.4, at `fd3aa3c9`):
+
+- `go build ./...`: pass. `go vet ./...`: pass.
+- `go run ./hack/hosting-lint`: fails, 5 new uses, 0 stale. D's 28 are gone. By owner: E 3
+  (cmd/epp/runner runner.go and test_runner.go AfterFunc, config/loader defaults.go range-map);
+  B 1 (`flowcontrol/controller/controller.go` `go publisher.Run`); A 1
+  (`interface/datalayer/scalar_samples.go` FreshWithin `time.Since`).
+- `go run ./hack/hosting-lint -budget`: fails, 803 of 610 changed upstream lines in 78 files
+  (721 before; D adds 82).
+- `go test -race -count=1 ./pkg/kvevents/... ./pkg/kvcache/... ./pkg/epp/... ./pkg/common/...`
+  (D's packages plus A, B and C's): 186 packages ok, 0 data races. One failure: the known
+  upstream `cross_plugin/redis` TestSetBatchRetriedWriteKeepsCaches.
+- `go test ./pkg/embed/... ./blisembed/... -skip 'TestConformance$'`: blisembed and
+  blisembed/embedtest ok. pkg/embed fails 40 top-level tests (42 before). 39 fail on
+  `systemone-parser` "has not been audited" (area E); TestClassify_AllowList misses the drop
+  reasons rejected-size-limit, rejected-over-quota, rejected-flow-limit (area E). D's two causes
+  (SGLang lora case, precise-prefix zmqEndpoint refusal) no longer appear.
