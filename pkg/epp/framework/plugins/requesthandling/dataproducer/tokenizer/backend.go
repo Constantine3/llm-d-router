@@ -296,7 +296,7 @@ func speechCacheSalt(tts *fwkrequest.TextToSpeechRequest) string {
 	writeString(xVector)
 	derived := strconv.FormatUint(d.Sum64(), 16)
 	if extraParamsUseRandom(tts.ExtraParams) {
-		derived += ":" + uuid.NewString()
+		derived += ":" + uuid.NewString() //blis:wallclock-ok any fresh salt shares no prefix, which is the whole decision
 	}
 	if tts.CacheSalt == "" {
 		return derived
