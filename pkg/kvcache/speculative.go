@@ -23,7 +23,9 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
@@ -40,6 +42,7 @@ import (
 // expired by then, so reclaiming memory does not scan the hints.
 type SpeculativeIndex struct {
 	ttl time.Duration
+	clk clock.WithTicker // blis: the runtime clock (SetClock); nil is the wall clock
 
 	mu                      sync.RWMutex
 	current, previous       map[kvblock.BlockHash][]speculativeHint
@@ -115,7 +118,7 @@ func (s *SpeculativeIndex) AddForRequest(requestID string, keys []kvblock.BlockH
 func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string) {
 	// Read under mu, so an Add that writes later never sets an earlier expiry
 	// and a renewed prefix does not expire before the keys past it.
-	expiresAt := time.Now().Add(s.ttl)
+	expiresAt := s.clock().Now().Add(s.ttl)
 	for _, key := range keys {
 		hints := s.current[key]
 		renewed := false
@@ -197,7 +200,7 @@ func (s *SpeculativeIndex) Match(keys []kvblock.BlockHash, podFilter sets.Set[st
 	if len(keys) == 0 {
 		return nil
 	}
-	now := time.Now()
+	now := s.clock().Now()
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -263,17 +266,20 @@ func (s *SpeculativeIndex) rotate() {
 // written to it has expired. With a non-positive TTL there is nothing to
 // rotate, and Run only waits for ctx.
 func (s *SpeculativeIndex) Run(ctx context.Context) {
+	rt := hosting.From(ctx)
 	if s.ttl <= 0 {
+		rt.Park(func() bool { return ctx.Err() != nil })
 		<-ctx.Done()
 		return
 	}
-	timer := time.NewTimer(s.ttl)
+	timer := s.clock().NewTimer(s.ttl)
 	defer timer.Stop()
 	for {
+		rt.Park(func() bool { return ctx.Err() != nil || len(timer.C()) > 0 })
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-timer.C():
 			s.rotate()
 			timer.Reset(s.ttl)
 		}

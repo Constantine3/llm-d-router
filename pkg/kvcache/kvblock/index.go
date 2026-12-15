@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -88,7 +89,7 @@ func NewIndex(ctx context.Context, cfg *IndexConfig) (Index, error) {
 	if cfg.EnableMetrics {
 		idx = NewInstrumentedIndex(idx)
 		metrics.Register()
-		if cfg.MetricsLoggingInterval > 0 {
+		if cfg.MetricsLoggingInterval > 0 && !hosting.From(ctx).Hosted() { // blis: a wall-clock log loop; a host reads the metrics
 			// this is non-blocking
 			metrics.StartMetricsLogging(ctx, cfg.MetricsLoggingInterval)
 		}
