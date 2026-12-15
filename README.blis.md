@@ -170,7 +170,7 @@ pins the commit of this repository that carries the index, reads `reference-conf
 named file to the router as its configuration, with a swept knob changed in a copy.
 
 `reference-configs/policies.json` is the machine-readable entry point. Its `router` block states the release the
-files are valid for: upstream `v1.0.0` (commit `b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92`) plus the
+files are valid for: upstream `v1.1.0` (commit `16d145f3078621f2ed4a7b795259be4692c58505`) plus the
 fork's changes, tested from `4bce4f8f2176eb62ce648feb411d8f1ac19b0790`, the commit that hosts the plugins the guide files use. The files carry no commit of
 their own; the commit that holds them is the pin, and the tests below fail at any commit where a
 file stops loading or stops behaving as the index says.
@@ -262,32 +262,26 @@ sed -n '15,50p' "$G/wide-ep/router/wide-ep.values.yaml" | sed 's/^        //' | 
 
 ### What round-robin does
 
-The router at this commit has no policy that rotates strictly over endpoints, one per request.
-`round-robin` is the max-score picker with no scorer: every candidate scores 0, and the picker
-rotates the tied candidates by a counter (`picker/maxscore/picker.go:108-117`,
-`picker/common.go:119-132`). The rotation is strict only if the candidates reach the picker in a
-fixed order, and they do not:
+On v1.1.0 `round-robin` rotates strictly, one step per request, in each candidate pool. It is the
+max-score picker with no scorer: every candidate scores 0, so all are tied. The picker sorts the
+tied candidates by namespace and name (llm-d v1.1.0
+`pkg/epp/framework/plugins/scheduling/picker/maxscore/picker.go:97-106`), draws one counter per
+candidate pool (`picker.go:111`; the counter is kept per `PoolKey`, a hash of the pool's endpoint
+names, `picker/common.go:78-105`), and rotates the tied candidates by it (`picker.go:112-121`,
+`picker/common.go:118-137`). The order the candidates reach the picker in no longer reaches the
+choice, so the result is the same hosted and outside hosting. Prefill and decode are different
+pools, so each keeps its own counter and rotates on its own.
 
-- In a hosted runtime (the one BLIS embeds) the scheduler puts them in a seeded random order before
-  every pick (`pkg/epp/scheduling/scheduler_profile.go:363-370`, added by the fork's hosting
-  change). A rotation of a random order is a random order, so the choice is uniformly random, as
-  `random-picker`'s is.
-- Outside hosting the order is Go map order (`scheduler_profile.go:358-362`), which is not fixed
-  either.
+What the tests show, for P/D pools of two, four and three endpoints each, 240 requests per pool
+(`pkg/embed` `TestRoundRobinOfAPDPoolIsStrictPerPool`): in the prefill pool and the decode pool
+alike the choice is a fixed cycle over every endpoint of the pool, and each endpoint is chosen
+exactly 240/size times. A colocated pool of four does the same (`TestRoundRobinOfAColocatedPoolIsStrict`),
+and so does the router outside hosting (`cmd/epp/runner` `TestRoundRobinOutsideHostingIsStrict`).
+`strict_per_request_rotation` is `true` for `round-robin` in the index.
 
-What the tests show, in a hosted router, for P/D pools of two, four and three endpoints each, 240
-requests per pool (`TestRoundRobinOfAnEvenPDPoolReachesEveryEndpointButIsNotStrict`): every
-endpoint of every pool is chosen, in the decode pool and the prefill pool alike, the counts are
-close to equal (for example 111 and 129 in a pool of two, 52 to 65 in a pool of four), and the
-sequence is not a fixed cycle. The counter is drawn at each profile pick, so a request that takes a
-prefill pick and a decode pick draws it twice; with the candidates in a fixed order that would give
-an even-sized pool only every other endpoint. Removing the shuffle shows it: with the line
-commented out the same test finds one endpoint of two taking all 240 requests, and two endpoints of four taking 120 each.
-The shuffle is what prevents it, and the test guards the shuffle.
-
-So a substrate text that calls the policy round-robin and says it rotates is wrong in both
-directions: it does not rotate, and it does not starve half an even-sized pool. It picks at random
-among equal scores. `strict_per_request_rotation` is `false` for every policy in the index.
+v1.0.0 differed: its picker rotated the candidates in the order they arrived, which was a seeded
+random order in a hosted runtime and Go map order outside it, so the choice was random among equal
+scores.
 
 ### Knobs
 

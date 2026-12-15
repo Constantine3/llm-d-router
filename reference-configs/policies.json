@@ -3,8 +3,8 @@
   "router": {
     "repository": "inference-sim/llm-d-router",
     "branch": "llm-d-r",
-    "upstream_release": "v1.0.0",
-    "upstream_base": "b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92",
+    "upstream_release": "v1.1.0",
+    "upstream_base": "16d145f3078621f2ed4a7b795259be4692c58505",
     "fork_tag_before_this_change": "v1.0.0-blis.3",
     "tested_from": "4bce4f8f2176eb62ce648feb411d8f1ac19b0790",
     "config_api": "llm-d.ai/v1 EndpointPickerConfig",
