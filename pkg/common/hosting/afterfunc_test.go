@@ -84,3 +84,32 @@ func TestAfterFunc(t *testing.T) {
 		}
 	}
 }
+
+// heldRuntime is a hosted runtime whose Go holds fn until the test runs it.
+type heldRuntime struct {
+	fakeRuntime
+	held *[]func()
+}
+
+func (r heldRuntime) Go(fn func())     { *r.held = append(*r.held, fn) }
+func (r heldRuntime) Park(func() bool) {}
+
+// TestAfterFuncStopAfterDone: once the context is done, stop reports false and f still runs, as
+// context.AfterFunc documents, even when the hosted wait has not yet run.
+func TestAfterFuncStopAfterDone(t *testing.T) {
+	var held []func()
+	for _, base := range []context.Context{context.Background(), Into(context.Background(), heldRuntime{held: &held})} {
+		ctx, cancel := context.WithCancel(base)
+		var ran atomic.Int32
+		stop := AfterFunc(ctx, func() { ran.Add(1) })
+		cancel()
+		if stop() {
+			t.Fatalf("hosted=%v: stop after the context is done must report false", From(base).Hosted())
+		}
+		for _, fn := range held {
+			fn()
+		}
+		held = nil
+		waitFor(t, func() bool { return ran.Load() == 1 }, "f did not run after a stop that reported false")
+	}
+}

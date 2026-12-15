@@ -146,8 +146,9 @@ func (t hostedTransport) CloseIdleConnections() {
 
 // AfterFunc is context.AfterFunc for code that may run under a hosted runtime. Under a runtime
 // that is not hosted it is context.AfterFunc. Under a hosted runtime the callback must not run on
-// a goroutine the host cannot see, so f runs on Runtime.Go after a Park on ctx being done; stop
-// prevents f from running and reports whether it did, as context.AfterFunc's stop does.
+// a goroutine the host cannot see, so f runs on Runtime.Go after a Park on ctx being done. As with
+// context.AfterFunc, stop reports true if it stopped f from running, and false once ctx is done (f
+// has started or will) or after an earlier stop.
 func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
 	rt := From(ctx)
 	if !rt.Hosted() {
@@ -167,6 +168,9 @@ func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
 		}
 	})
 	return func() bool {
+		if ctx.Err() != nil { // done: f has started or will, even if the wait has not yet run
+			return false
+		}
 		if state.CompareAndSwap(pending, stopped) {
 			close(stopCh)
 			return true
