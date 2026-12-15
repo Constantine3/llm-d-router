@@ -377,14 +377,11 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, request *fwksche
 	// is then restored in place, so ScoredCandidates and any target pointing
 	// into storage carry the underlying endpoint. Violations dropped: Pick has
 	// no error return, see runFilterPlugins.
-	// TODO(v1.1.0-hosting): under a hosted runtime, sort scoredEndpoints by ID and shuffle with
-	// rt.Rand("scheduler-map-order") before the picker (v1.0.0-blis.7
-	// pkg/epp/scheduling/scheduler_profile.go:23,33,363-370); v1.1.0 builds endpoints and storage in
-	// parallel, so permute them together.
 	scoped, _ := datalayer.Scope(logger, pickerExtensionPoint, p.picker, endpoints)
 	for i := range storage {
 		storage[i].Endpoint = scoped[i]
 	}
+	hostedPickOrder(ctx, scoredEndpoints) // hosted: tie order from the runtime
 	typedName := p.picker.TypedName()
 	debug := logger.V(logutil.DEBUG)
 	debugEnabled := debug.Enabled()
