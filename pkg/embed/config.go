@@ -142,6 +142,19 @@ type configDoc struct {
 	// profiles; topologyOK is false when it does not parse so (no topology fact is reported).
 	topology   topologyDoc
 	topologyOK bool
+	// crossReplica is the document's two cross-replica blocks; crossReplicaOK is false when it
+	// does not parse so.
+	crossReplica   crossReplicaDoc
+	crossReplicaOK bool
+}
+
+type crossReplicaDoc struct {
+	FlowControl struct {
+		CrossReplica any `json:"crossReplica"`
+	} `json:"flowControl"`
+	DataLayer struct {
+		CrossReplica any `json:"crossReplica"`
+	} `json:"dataLayer"`
 }
 
 type topologyDoc struct {
@@ -162,6 +175,7 @@ func readConfig(raw []byte) configDoc {
 	}
 	doc.builtin = len(raw) == 0
 	doc.topologyOK = yaml.Unmarshal(raw, &doc.topology) == nil
+	doc.crossReplicaOK = yaml.Unmarshal(raw, &doc.crossReplica) == nil
 	return doc
 }
 
@@ -361,11 +375,23 @@ func topologyExtractorFacts(name string, params map[string]any) contract.Topolog
 //     pool's endpoints and a round-robin cursor, which the router's endpoint events keep; the
 //     host's assumption is that a render call takes no simulated time (as with a fixed url);
 //   - a precise-prefix-cache-producer whose index is in Redis reaches the network, and the
-//     cost-aware index ranges a sync.Map, so its order is not reproducible;
+//     cost-aware index ranges a sync.Map, so its order is not reproducible; its kvEventsConfig
+//     concurrency must be positive, as kvevents.NewPool requires, though the hosted pool runs no
+//     workers;
+//   - flowControl.crossReplica and dataLayer.crossReplica share state with other router
+//     replicas, and BLIS runs one router replica (LIF-6);
 //   - a prefix-cache-affinity-filter whose load gate reads TTFT from the latency predictor
 //     (ttftSource latencyPredictor) consumes an external service; its default source,
 //     prefillThroughput, reads the in-flight load.
 func hostingRefusal(doc configDoc) error {
+	if doc.crossReplicaOK {
+		if enabled(doc.crossReplica.FlowControl.CrossReplica) {
+			return errors.New("flowControl.crossReplica is set; BLIS runs one router replica (LIF-6)")
+		}
+		if enabled(doc.crossReplica.DataLayer.CrossReplica) {
+			return errors.New("dataLayer.crossReplica is set; BLIS runs one router replica (LIF-6)")
+		}
+	}
 	if doc.topologyOK {
 		if err := topologyRefusal(doc.topology); err != nil {
 			return err
@@ -397,6 +423,12 @@ func hostingRefusal(doc configDoc) error {
 			}
 			if enabled(index["costAwareMemoryConfig"]) {
 				return fmt.Errorf("plugin %q uses the cost-aware index, whose lookups range a sync.Map in no fixed order", p.name())
+			}
+			events, _ := p.Parameters["kvEventsConfig"].(map[string]any)
+			if c, set := events["concurrency"]; set { // another type fails the router's own decoding
+				if n, ok := c.(float64); ok && n <= 0 {
+					return fmt.Errorf("plugin %q sets kvEventsConfig.concurrency %v; the router refuses a value that is not positive", p.name(), c)
+				}
 			}
 		}
 	}
