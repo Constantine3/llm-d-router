@@ -134,12 +134,7 @@ func (p *RequestEvictor) PreRequest(
 	// Bind untrack to the request context's lifetime as a safety net. If the client disconnects and
 	// ResponseBody(EndOfStream) never fires, the callback still cleans up the request. It also runs
 	// after a normal completion, which is safe because cleanupRequest is idempotent.
-	if rt := hosting.From(ctx); rt.Hosted() {
-		// The AfterFunc callback runs on a goroutine the host cannot see: wait on the host instead.
-		rt.Go(func() { rt.Park(func() bool { return ctx.Err() != nil }); <-ctx.Done(); p.cleanupRequest(requestID) })
-	} else {
-		context.AfterFunc(ctx, func() { p.cleanupRequest(requestID) })
-	}
+	hosting.AfterFunc(ctx, func() { p.cleanupRequest(requestID) })
 
 	log.FromContext(ctx).V(logutil.DEBUG).Info("Tracked in-flight request",
 		"requestID", requestID,
