@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"slices"
 	"sync"
 
@@ -166,8 +168,23 @@ func (p *Producer) HostedPodTierBlocks(podIdentifier, deviceTier string) (map[ui
 	return out, nil
 }
 
-// sortedFormats returns the formats of groups in a fixed order, so Produce matches the formats in
-// the same order on every run: Go map order is random, and a hosted run must repeat.
+// formatGroups yields groups by cache format for Produce. Outside a host it is upstream's range
+// over the map, in Go's random map order. A hosted run must repeat, so under a host it yields the
+// formats in sortedFormats' fixed order.
+func formatGroups(ctx context.Context, groups map[kvblock.CacheFormat][]endpointWithPodID) iter.Seq2[kvblock.CacheFormat, []endpointWithPodID] {
+	if !hosting.From(ctx).Hosted() {
+		return maps.All(groups) //blis:wallclock-ok upstream map order, outside a host only
+	}
+	return func(yield func(kvblock.CacheFormat, []endpointWithPodID) bool) {
+		for _, format := range sortedFormats(groups) {
+			if !yield(format, groups[format]) {
+				return
+			}
+		}
+	}
+}
+
+// sortedFormats returns the formats of groups in a fixed order: by block size, plain before bigram.
 func sortedFormats(groups map[kvblock.CacheFormat][]endpointWithPodID) []kvblock.CacheFormat {
 	formats := make([]kvblock.CacheFormat, 0, len(groups))
 	for format := range groups { //blis:wallclock-ok collected, then sorted below

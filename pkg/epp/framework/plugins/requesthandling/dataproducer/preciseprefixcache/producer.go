@@ -452,8 +452,7 @@ func (p *Producer) Produce(ctx context.Context,
 	}
 	keysByFormat := make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(groups))
 	var results []endpointResult
-	for _, format := range sortedFormats(groups) { // blis: a fixed order, not map order (hosted.go)
-		group := groups[format]
+	for format, group := range formatGroups(ctx, groups) { // blis: hosted.go
 		perPromptKeys, perPromptMMContent, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())

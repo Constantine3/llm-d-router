@@ -19,6 +19,7 @@ package preciseprefixcache
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"sync"
@@ -312,6 +313,32 @@ func TestSortedFormats_FixedOrder(t *testing.T) {
 	for range 20 {
 		assert.Equal(t, want, sortedFormats(groups))
 	}
+}
+
+// Produce takes the formats in the fixed order under a host, and in upstream's map order outside one.
+func TestFormatGroups_HostedFixedNotHostedMapOrder(t *testing.T) {
+	groups := map[kvblock.CacheFormat][]endpointWithPodID{}
+	for size := 1; size <= 8; size++ {
+		groups[kvblock.CacheFormat{BlockSize: size}] = []endpointWithPodID{{podID: fmt.Sprint(size)}}
+	}
+	order := func(ctx context.Context) []kvblock.CacheFormat {
+		var got []kvblock.CacheFormat
+		for format, group := range formatGroups(ctx, groups) {
+			require.Equal(t, groups[format], group)
+			got = append(got, format)
+		}
+		return got
+	}
+	hosted := hosting.Into(context.Background(), newFakeHostedRuntime())
+	seen := map[string]bool{}
+	for range 50 {
+		assert.Equal(t, sortedFormats(groups), order(hosted))
+		got := order(context.Background())
+		assert.ElementsMatch(t, sortedFormats(groups), got)
+		seen[fmt.Sprint(got)] = true
+	}
+	// Go randomizes the start of each map range, so 50 ranges over 8 keys in one order do not happen.
+	assert.Greater(t, len(seen), 1, "outside a host the formats must come in map order, not a fixed one")
 }
 
 // (d) Without a hosted runtime New takes the process path, and the Hosted* entry points refuse.
