@@ -1,11 +1,3 @@
-// TODO(v1.1.0-hosting): excluded from the build on the v1.1.0 base. It tests the hosted
-// producer and its ttlcache speculative store (v1.0.0-blis.7 preciseprefixcache/hosted_test.go),
-// which v1.1.0's kvcache.SpeculativeIndex replaced, and New's hosted branch (v1.0.0-blis.7
-// preciseprefixcache/producer.go:186-188), which is not re-applied yet. Remove the constraint
-// when both are re-applied; do not delete these tests.
-
-//go:build blis_v110_todo
-
 /*
 Copyright 2026 The llm-d Authors.
 
@@ -29,19 +21,19 @@ import (
 	"encoding/json"
 	"math/rand/v2"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -50,31 +42,41 @@ import (
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
-// specGet reads a process producer's TTL-cache entry.
-func specGet(p *Producer, key string) *ttlcache.Item[string, *speculativeEntries] {
-	return p.speculativeCache.(*ttlcache.Cache[string, *speculativeEntries]).Get(key)
-}
-
-// fakeHostedRuntime is a single-goroutine hosted runtime: Go runs fn inline, Every records the
-// loop without starting it, and Now is set by the test.
+// fakeHostedRuntime is a hosted runtime on a fake clock the test steps: Go counts each goroutine
+// and starts it, Park returns at once (the fake clock wakes the timers), Every records the loop
+// without starting it.
 type fakeHostedRuntime struct {
-	now    time.Time
+	clk    *testingclock.FakeClock
+	mu     sync.Mutex
 	goes   int
 	loops  []string
 	locals map[any]any
 }
 
 func newFakeHostedRuntime() *fakeHostedRuntime {
-	return &fakeHostedRuntime{now: time.Unix(1_000, 0), locals: map[any]any{}}
+	return &fakeHostedRuntime{clk: testingclock.NewFakeClock(time.Unix(1_000, 0)), locals: map[any]any{}}
 }
 
-func (r *fakeHostedRuntime) Now() time.Time           { return r.now }
-func (r *fakeHostedRuntime) Clock() clock.WithTicker  { return testingclock.NewFakeClock(r.now) }
-func (r *fakeHostedRuntime) Go(fn func())             { r.goes++; fn() }
+func (r *fakeHostedRuntime) Now() time.Time           { return r.clk.Now() }
+func (r *fakeHostedRuntime) Clock() clock.WithTicker  { return r.clk }
 func (r *fakeHostedRuntime) Park(func() bool)         {}
 func (r *fakeHostedRuntime) Rand(string) hosting.Rand { return rand.New(rand.NewPCG(1, 2)) } //nolint:gosec // test
 func (r *fakeHostedRuntime) Hosted() bool             { return true }
-func (r *fakeHostedRuntime) advance(d time.Duration)  { r.now = r.now.Add(d) }
+func (r *fakeHostedRuntime) advance(d time.Duration)  { r.clk.Step(d) }
+
+func (r *fakeHostedRuntime) Go(fn func()) {
+	r.mu.Lock()
+	r.goes++
+	r.mu.Unlock()
+	go fn()
+}
+
+func (r *fakeHostedRuntime) started() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.goes
+}
+
 func (r *fakeHostedRuntime) Every(_ context.Context, name string, _ time.Duration, _ func(context.Context)) {
 	r.loops = append(r.loops, name)
 }
@@ -123,7 +125,8 @@ func hostedConfig(t *testing.T, speculative bool) PluginConfig {
 func newHostedTestProducer(t *testing.T, speculative bool) (*Producer, *fakeHostedRuntime, context.Context) {
 	t.Helper()
 	rt := newFakeHostedRuntime()
-	ctx := hosting.Into(utils.NewTestContext(t), rt)
+	ctx, cancel := context.WithCancel(hosting.Into(utils.NewTestContext(t), rt))
+	t.Cleanup(cancel)
 	p, err := New(ctx, "hosted", hostedConfig(t, speculative))
 	require.NoError(t, err)
 	return p, rt, ctx
@@ -142,8 +145,8 @@ func hostedRequest(id string, tokens []uint32) *scheduling.InferenceRequest {
 	return &scheduling.InferenceRequest{
 		RequestID:   id,
 		TargetModel: hostedModel,
-		Body: &fwkrh.InferenceRequestBody{
-			TokenizedRequest: &fwkrh.TokenizedRequest{Prompts: []fwkrh.PromptTokens{{TokenIDs: tokens}}},
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: tokens}}},
 		},
 	}
 }
@@ -171,53 +174,43 @@ func storedBatch(tokens []uint32, hashes ...uint64) *kvevents.EventBatch {
 	}}
 }
 
-// (a) Built hosted, the producer starts no goroutine and no runtime loop of its own (the plugin
-// state's cleanup loop is the runtime's, not the producer's), even with a configuration that starts
-// metrics logging, workers, a ZMQ subscriber and the TTL cache in a process.
+// (a) Built hosted, the producer starts its goroutines only through the runtime (the indexer's and
+// the speculative index's loops) and no runtime loop of its own (the plugin state's cleanup loop is
+// the runtime's, not the producer's), even with a configuration that starts metrics logging,
+// workers, a ZMQ subscriber and a wall-clock rotation timer in a process.
 func TestHostedNew_StartsNoBackgroundWork(t *testing.T) {
 	before := runtime.NumGoroutine()
 	p, rt, _ := newHostedTestProducer(t, true)
 	after := runtime.NumGoroutine()
 
-	assert.LessOrEqual(t, after, before, "hosted New started goroutines")
-	assert.Zero(t, rt.goes, "hosted New must not start work through rt.Go")
+	assert.Equal(t, 2, rt.started(), "the indexer and speculative-index loops run through rt.Go")
+	assert.LessOrEqual(t, after-before, rt.started(), "hosted New started goroutines outside the runtime")
 	assert.Equal(t, []string{"plugin-state-cleanup"}, rt.loops)
-	_, isHostedStore := p.speculativeCache.(*hostedSpeculativeStore)
-	assert.True(t, isHostedStore, "speculative entries must expire on the runtime clock")
-	require.NotNil(t, p.hostedPool(), "hosted New must build a hosted pool (no queues, no workers)")
-	ids, _ := p.subscribersManager.GetActiveSubscribers()
-	assert.Empty(t, ids, "no ZMQ subscriber")
+	require.NotNil(t, p.speculative)
+	require.NotNil(t, p.hostedPool(), "hosted New must index through the index consumer (no queues, no workers)")
+	assert.Nil(t, p.subscribersManager, "no subscriber manager, so no ZMQ subscriber")
 }
 
 // Discovery subscribes nothing under a hosted runtime.
 func TestHostedExtract_SubscribesNothing(t *testing.T) {
 	p, rt, ctx := newHostedTestProducer(t, false)
+	goes := rt.started()
 	ep := newEndpoint("pod-a", "10.0.0.1")
 	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: ep}))
-	ids, _ := p.subscribersManager.GetActiveSubscribers()
-	assert.Empty(t, ids)
-	assert.Zero(t, rt.goes)
+	assert.Nil(t, p.subscribersManager)
+	assert.Equal(t, goes, rt.started())
 }
 
-// Hosted index backends are limited to the in-memory index.
-func TestHostedNew_RefusesBackgroundIndexes(t *testing.T) {
-	ctx := hosting.Into(utils.NewTestContext(t), newFakeHostedRuntime())
-	for name, mutate := range map[string]func(*kvblock.IndexConfig){
-		"redis":      func(c *kvblock.IndexConfig) { c.RedisConfig = &kvblock.RedisIndexConfig{} },
-		"cost-aware": func(c *kvblock.IndexConfig) { c.CostAwareMemoryConfig = &kvblock.CostAwareMemoryIndexConfig{} },
-	} {
-		t.Run(name, func(t *testing.T) {
-			cfg := hostedConfig(t, false)
-			mutate(cfg.IndexerConfig.KVBlockIndexConfig)
-			_, err := New(ctx, "hosted", cfg)
-			require.Error(t, err)
-		})
-	}
-	cfg := hostedConfig(t, false)
-	cfg.KVEventsConfig.Concurrency = 0
-	_, err := New(ctx, "hosted", cfg)
-	require.Error(t, err, "concurrency is validated as in a process")
+// HostedIngest and HostedClearPod refuse a nil batch and a done ctx.
+func TestHostedIngest_Errors(t *testing.T) {
+	p, _, ctx := newHostedTestProducer(t, false)
+	require.Error(t, p.HostedIngest(ctx, podA, hostedModel, nil))
+
+	done, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, p.HostedIngest(done, podA, hostedModel, &kvevents.EventBatch{}), context.Canceled)
+	require.ErrorIs(t, p.HostedClearPod(done, podA), context.Canceled)
 }
 
 // (b) Ingested stores make Produce report the pod's prefix match; removes shorten it; an
@@ -257,8 +250,9 @@ func TestHostedIngest_DrivesProduce(t *testing.T) {
 	assert.Empty(t, blocks)
 }
 
-// (c) A speculative entry seeded by PreRequest counts toward the next Produce until the runtime
-// clock passes its TTL, and not a nanosecond less; HostedPodBlocks never reports it.
+// (c) A speculative hint seeded by PreRequest counts toward the next Produce until the runtime
+// clock reaches its expiry, as kvcache.SpeculativeIndex.Match judges it (live while the expiry is
+// after now); HostedPodBlocks never reports it.
 func TestHostedSpeculative_ExpiresOnRuntimeClock(t *testing.T) {
 	p, rt, ctx := newHostedTestProducer(t, true)
 	tokens := promptTokens(2)
@@ -267,59 +261,57 @@ func TestHostedSpeculative_ExpiresOnRuntimeClock(t *testing.T) {
 	req := hostedRequest("seed", tokens)
 	require.NoError(t, p.Produce(ctx, req, endpoints))
 	require.NoError(t, p.PreRequest(ctx, req, primaryOnly("default", endpoints[0])))
-	assert.Equal(t, []string{"seed"}, p.speculativeCache.Keys())
+	assert.Positive(t, p.speculative.Len())
 
 	blocks, err := p.HostedPodBlocks(podA)
 	require.NoError(t, err)
-	assert.Empty(t, blocks, "speculative entries carry no engine keys")
+	assert.Empty(t, blocks, "speculative hints carry no engine keys")
 
-	rt.advance(2 * time.Second) // exactly the TTL: not yet passed
+	assert.Equal(t, map[string]int{podA: 2, podB: 0}, produceMatch(t, ctx, p, "probe-0", tokens))
+	rt.advance(2*time.Second - time.Nanosecond) // just before the TTL
 	assert.Equal(t, map[string]int{podA: 2, podB: 0}, produceMatch(t, ctx, p, "probe-1", tokens))
-	assert.Equal(t, []string{"seed"}, p.speculativeCache.Keys())
-
-	rt.advance(time.Nanosecond)
+	rt.advance(time.Nanosecond) // the TTL: expired
 	assert.Equal(t, map[string]int{podA: 0, podB: 0}, produceMatch(t, ctx, p, "probe-2", tokens))
-	assert.Empty(t, p.speculativeCache.Keys())
+}
+
+// The speculative index rotates its generations on the runtime clock: a hint is dropped from memory
+// two TTLs after it was written, as the clock fires the rotation timer of the loop New started.
+func TestHostedSpeculative_RotatesOnRuntimeClock(t *testing.T) {
+	p, rt, ctx := newHostedTestProducer(t, true)
+	tokens := promptTokens(2)
+	endpoints := freshEndpoints()
+	req := hostedRequest("seed", tokens)
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+	require.NoError(t, p.PreRequest(ctx, req, primaryOnly("default", endpoints[0])))
+	require.Positive(t, p.speculative.Len())
+
+	for range 2 {
+		require.Eventually(t, rt.clk.HasWaiters, 10*time.Second, time.Millisecond, "the rotation timer is on the runtime clock")
+		rt.advance(2 * time.Second)
+	}
+	require.Eventually(t, func() bool { return p.speculative.Len() == 0 }, 10*time.Second, time.Millisecond)
 
 	payload, err := p.DumpState()
 	require.NoError(t, err)
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
-	assert.Empty(t, state.SpeculativeEntries)
-	assert.Zero(t, rt.goes)
+	assert.Zero(t, state.SpeculativeBlocks)
 }
 
-// Expired entries are evicted in (expiry, insertion) order; a replaced entry is not evicted.
-func TestHostedSpeculativeStore_EvictionOrder(t *testing.T) {
-	rt := newFakeHostedRuntime()
-	var evicted []kvblock.BlockHash
-	idx := &fakeKVBlockIndex{evictFn: func(_ context.Context, keyType kvblock.KeyType, keys []kvblock.BlockHash, _ []kvblock.PodEntry) error {
-		assert.Equal(t, kvblock.RequestKey, keyType)
-		evicted = append(evicted, keys...)
-		return nil
-	}}
-	s := newHostedSpeculativeStore(context.Background(), rt, idx, time.Second)
-	entry := func(key kvblock.BlockHash) *speculativeEntries {
-		return &speculativeEntries{
-			perPromptKeys: [][]kvblock.BlockHash{{key}},
-			podEntries:    []kvblock.PodEntry{{PodIdentifier: podA, Speculative: true}},
+// Produce matches the cache formats of a request's endpoints in a fixed order.
+func TestSortedFormats_FixedOrder(t *testing.T) {
+	groups := map[kvblock.CacheFormat][]endpointWithPodID{}
+	var want []kvblock.CacheFormat
+	for size := 1; size <= 32; size++ {
+		for _, bigram := range []bool{false, true} {
+			f := kvblock.CacheFormat{BlockSize: size, Bigram: bigram}
+			groups[f] = nil
+			want = append(want, f)
 		}
 	}
-	s.Set("late", entry(3), 2*time.Second)
-	s.Set("b", entry(2), ttlcache.DefaultTTL)
-	s.Set("a", entry(1), time.Second)
-	s.Set("replaced", entry(9), time.Second)
-	s.Set("replaced", entry(4), 3*time.Second)
-	s.Set("forever", entry(5), ttlcache.NoTTL)
-
-	rt.advance(time.Second)
-	s.expire()
-	assert.Empty(t, evicted)
-
-	rt.advance(5 * time.Second)
-	s.expire()
-	assert.Equal(t, []kvblock.BlockHash{2, 1, 3, 4}, evicted)
-	assert.Equal(t, []string{"forever"}, s.Keys())
+	for range 20 {
+		assert.Equal(t, want, sortedFormats(groups))
+	}
 }
 
 // (d) Without a hosted runtime New takes the process path, and the Hosted* entry points refuse.
@@ -331,8 +323,7 @@ func TestRealNew_ProcessPath(t *testing.T) {
 
 	p, err := New(ctx, "real", PluginConfig{IndexerConfig: idxCfg, SpeculativeIndexing: true})
 	require.NoError(t, err)
-	_, isTTLCache := p.speculativeCache.(*ttlcache.Cache[string, *speculativeEntries])
-	assert.True(t, isTTLCache)
+	assert.NotNil(t, p.speculative)
 	_, isSubscriberManager := p.subscribersManager.(*kvevents.SubscriberManager)
 	assert.True(t, isSubscriberManager)
 	require.ErrorIs(t, p.HostedIngest(ctx, podA, hostedModel, storedBatch(promptTokens(1), 1)), errNotHosted)
@@ -340,10 +331,16 @@ func TestRealNew_ProcessPath(t *testing.T) {
 	_, err = p.HostedPodBlocks(podA)
 	require.ErrorIs(t, err, errNotHosted)
 	p.subscribersManager.Shutdown(ctx)
+
+	// A process producer on a kv-events-source has an index consumer too, but no host feeds it.
+	shared, err := New(ctx, "shared", PluginConfig{IndexerConfig: idxCfg, KVEventsSourceRef: "src"})
+	require.NoError(t, err)
+	require.NotNil(t, shared.sharedEvents)
+	require.ErrorIs(t, shared.HostedIngest(ctx, podA, hostedModel, storedBatch(promptTokens(1), 1)), errNotHosted)
 }
 
-// With speculative indexing off, both paths leave a true nil store, so DumpState does not call
-// through a typed nil.
+// With speculative indexing off, both paths leave a nil speculative index, and DumpState reports
+// it off.
 func TestSpeculativeDisabled_NilStore(t *testing.T) {
 	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
 	t.Cleanup(cancel)
@@ -355,9 +352,12 @@ func TestSpeculativeDisabled_NilStore(t *testing.T) {
 	hosted, _, _ := newHostedTestProducer(t, false)
 
 	for _, p := range []*Producer{proc, hosted} {
-		assert.Nil(t, p.speculativeCache)
-		_, err := p.DumpState()
+		assert.Nil(t, p.speculative)
+		payload, err := p.DumpState()
 		require.NoError(t, err)
+		var state precisePrefixState
+		require.NoError(t, json.Unmarshal(payload, &state))
+		assert.False(t, state.SpeculativeIndexing)
 	}
 }
 

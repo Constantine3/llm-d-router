@@ -259,10 +259,6 @@ func (p *Producer) PreRequest(ctx context.Context,
 ) error {
 	// Produce writes state on every request, so the cleanup cannot sit behind
 	// the speculative-indexing gate.
-	// TODO(v1.1.0-hosting): call p.expireSpeculative() here (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/prerequest.go:260). The
-	// speculativeStore return type of buildSpeculativeCache (prerequest.go:198) is gone with v1.1.0
-	// kvcache.SpeculativeIndex.
 	defer p.pluginState.Delete(request.RequestID)
 
 	ctx, span := tracing.Tracer(rhplugins.TracerScope).Start(ctx, "pre_request_precise_prefix_cache",

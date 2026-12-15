@@ -25,15 +25,15 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
+// newTestHostedPool is the pool a hosted precise-prefix-cache-producer applies KV events to:
+// upstream's index consumer (NewIndexConsumer), which the producer builds under a hosted runtime.
 func newTestHostedPool(t *testing.T, blockSize int) (*Pool, kvblock.Index, kvblock.TokenProcessor) {
 	t.Helper()
 	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
 	require.NoError(t, err)
 	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize, HashSeed: "test"})
 	require.NoError(t, err)
-	pool, err := NewHostedPool(DefaultConfig(), idx, tp, nil)
-	require.NoError(t, err)
-	return pool, idx, tp
+	return NewIndexConsumer(idx, tp), idx, tp
 }
 
 // A hosted pool has no queue shards and no workers, so nothing runs on the wall clock.
@@ -41,22 +41,12 @@ func TestNewHostedPool_NoQueuesNoWorkers(t *testing.T) {
 	pool, _, _ := newTestHostedPool(t, 4)
 	assert.Empty(t, pool.queues)
 	assert.Zero(t, pool.concurrency)
+	require.NotNil(t, pool.CacheFormats(), "the producer's indexer reads the pool's cache formats")
 	pool.Shutdown(context.Background()) // nothing to stop; must not block
 }
 
-func TestNewHostedPool_RequiresIndexAndTokenProcessor(t *testing.T) {
-	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
-	require.NoError(t, err)
-	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 4})
-	require.NoError(t, err)
-	_, err = NewHostedPool(nil, nil, tp, nil)
-	require.Error(t, err)
-	_, err = NewHostedPool(nil, idx, nil, nil)
-	require.Error(t, err)
-}
-
-// ProcessEventBatch applies stores, removes and clears synchronously, with the worker path's
-// semantics; ClearPod drops only the named pod.
+// ProcessEvents applies stores, removes and clears synchronously, with the worker path's
+// semantics; Reset drops only the named pod.
 func TestHostedPool_ProcessEventBatch(t *testing.T) {
 	ctx := context.Background()
 	pool, idx, tp := newTestHostedPool(t, 4)
@@ -70,32 +60,23 @@ func TestHostedPool_ProcessEventBatch(t *testing.T) {
 		require.NoError(t, err)
 		return len(got)
 	}
+	process := func(pod string, batch EventBatch) {
+		require.NoError(t, pool.ProcessEvents(ctx, EventSource{Endpoint: pod, ModelName: "m"}, batch))
+	}
 
-	store := &EventBatch{Events: []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{11, 12}, Tokens: tokens, BlockSize: 4}}}
-	require.NoError(t, pool.ProcessEventBatch(ctx, store, "pod-a:80", "m"))
-	require.NoError(t, pool.ProcessEventBatch(ctx, store, "pod-b:80", "m"))
+	store := EventBatch{Events: []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{11, 12}, Tokens: tokens, BlockSize: 4}}}
+	process("pod-a:80", store)
+	process("pod-b:80", store)
 	assert.Equal(t, 2, lookup("pod-a:80"))
 	assert.Equal(t, 2, lookup("pod-b:80"))
 
-	remove := &EventBatch{Events: []GenericEvent{&BlockRemovedEvent{BlockHashes: []uint64{12}}}}
-	require.NoError(t, pool.ProcessEventBatch(ctx, remove, "pod-a:80", "m"))
+	process("pod-a:80", EventBatch{Events: []GenericEvent{&BlockRemovedEvent{BlockHashes: []uint64{12}}}})
 	assert.Equal(t, 1, lookup("pod-a:80"))
 
-	require.NoError(t, pool.ClearPod(ctx, "pod-a:80"))
+	require.NoError(t, pool.Reset(ctx, EventSource{Endpoint: "pod-a:80"}))
 	assert.Equal(t, 0, lookup("pod-a:80"))
 	assert.Equal(t, 2, lookup("pod-b:80"))
 
-	cleared := &EventBatch{Events: []GenericEvent{&AllBlocksClearedEvent{}}}
-	require.NoError(t, pool.ProcessEventBatch(ctx, cleared, "pod-b:80", "m"))
+	process("pod-b:80", EventBatch{Events: []GenericEvent{&AllBlocksClearedEvent{}}})
 	assert.Equal(t, 0, lookup("pod-b:80"))
-}
-
-func TestHostedPool_ProcessEventBatchErrors(t *testing.T) {
-	pool, _, _ := newTestHostedPool(t, 4)
-	require.Error(t, pool.ProcessEventBatch(context.Background(), nil, "p", "m"))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, pool.ProcessEventBatch(ctx, &EventBatch{}, "p", "m"), context.Canceled)
-	require.ErrorIs(t, pool.ClearPod(ctx, "p"), context.Canceled)
 }
