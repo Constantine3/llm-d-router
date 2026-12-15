@@ -228,7 +228,7 @@ func TestPDSampleIsTheRoutersSample(t *testing.T) {
 		require.NoError(t, yaml.Unmarshal(b, &m))
 		return m
 	}
-	require.Equal(t, read("../../../deploy/config/pd-epp-config.yaml"), read(filepath.Join(referenceConfigs, "pd-prefix-based.yaml")))
+	require.Equal(t, read("../../../test/e2e/artifacts/config/pd-epp-config.yaml"), read(filepath.Join(referenceConfigs, "pd-prefix-based.yaml")))
 }
 
 // TestBuiltInDefaultIsTheDefaultFile: a router given no configuration runs what default.yaml
