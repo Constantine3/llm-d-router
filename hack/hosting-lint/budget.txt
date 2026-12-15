@@ -16,5 +16,7 @@
 # in-place hosting of the clock, timers, goroutines, random draws, map order and calls that
 # v1.1.0 adds on decision paths, across 75 files. Hooks stay in upstream's code, not in copies
 # of it, so that no routing logic has a second implementation.
+# +2 (899): the hosted precise-prefix producer refuses an unregistered KV-events engine type in
+# place, as New does outside a host (review of llm-d-router#33).
 upstream_base = 16d145f3078621f2ed4a7b795259be4692c58505
-max_changed_upstream_lines = 897
+max_changed_upstream_lines = 899
