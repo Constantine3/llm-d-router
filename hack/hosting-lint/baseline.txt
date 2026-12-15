@@ -27,8 +27,18 @@
 # "refused" means it is in `hostingReasons`.
 #   cmd/epp/runner/config_reload.go, pkg/epp/config/file_watcher.go, pkg/epp/config/loader/reload.go:
 #     config hot reload; runConfigWatcher runs only from Runner.setup and runWithFileDiscovery
-#     (runner.go:636,1543), which runner.Embed (embed.go:78-95) never calls.
-#   runner.go parseConfigurationPhaseTwo producerPhases walk: logs only (runner.go:1017-1021).
+#     (runner.go:637,1552), which runner.Embed (embed.go:72-116) never calls.
+#   runner.go parseConfigurationPhaseTwo producerPhases walk: logs only (runner.go:1018-1021).
+#     runner.Embed reaches it (embed.go:93); the walk decides nothing.
+#   runner.go serveWithDrain context.AfterFunc (area B rule): ext_proc drain, reached only from
+#     Run through runWithGracefulShutdown (runner.go:356,374); runner.Embed never calls it.
+#   runner/test_runner.go NewTestRunnerSetup: test harness setup; its only caller is
+#     test/framework/epp/harness/harness.go:408.
+#   flowcontrol/controller NewFlowController `go publisher.Run`: runs only with a cross-replica
+#     syncer (controller.go:229); pkg/embed refuses flowControl.crossReplica (config.go:393) and
+#     every syncer type (redis-syncer refused, p2p-syncer and local-syncer not audited).
+#   interface/datalayer ScalarSample.FreshWithin: its only caller is selectivekv/plugin.go:366;
+#     selective-kv-policy is not audited.
 #   loader/configloader.go checkCoordination: keys are sorted. loader/defaults.go `for _, p := range
 #     allPlugins`: any-match for a ProfileHandler (defaults.go:197-202).
 #   pkg/common/grpc/grpctest: test helper; no non-test importer.
@@ -74,7 +84,9 @@ cmd/epp/runner/runner.go	serveMetrics	context.WithTimeout	1	shutdownCtx, cancel 
 cmd/epp/runner/runner.go	serveMetrics	go-statement	1	go func() {
 cmd/epp/runner/runner.go	serveMetrics	range-map	1	for path, h := range profiling.PprofHandlers() {
 cmd/epp/runner/runner.go	serveWithDrain	go-statement	2	go func() {
+cmd/epp/runner/runner.go	serveWithDrain	context.AfterFunc	1	defer context.AfterFunc(extProcStop, cancel)()
 cmd/epp/runner/runner.go	serveWithDrain	time.After	1	case <-time.After(drainTimeout):
+cmd/epp/runner/test_runner.go	NewTestRunnerSetup	context.AfterFunc	1	context.AfterFunc(ctx, runner.stopServing)
 pkg/common/certs.go	NewCertReloader	go-statement	1	go func() {
 pkg/common/certs.go	NewCertReloader	time.AfterFunc	1	debounceTimer = time.AfterFunc(debounceDelay, func() {
 pkg/common/envoy/headers.go	GenerateHeadersMutation	range-map	1	for key, value := range headers {
@@ -164,6 +176,7 @@ pkg/epp/datastore/modelrewritestore.go	modelRewriteStore.deleteInternal	range-ma
 pkg/epp/datastore/modelrewritestore.go	modelRewriteStore.getAll	range-map	1	for _, rewrite := range ms.allReWrites {
 pkg/epp/datastore/modelrewritestore.go	modelRewriteStore.set	range-map	1	for model := range ms.rulesByExactModelMatch {
 pkg/epp/datastore/modelrewritestore.go	modelRewriteStore.set	range-map	1	for model := range ruleWithMetadata.exactModels() {
+pkg/epp/flowcontrol/controller/controller.go	NewFlowController	go-statement	1	go publisher.Run(fc.parentCtx)
 pkg/epp/flowcontrol/controller/internal/processor.go	Processor.processAllQueuesConcurrently	sync.WaitGroup.Go	1	wg.Go(func() {
 pkg/epp/flowcontrol/controller/internal/processor.go	Processor.processAllQueuesConcurrently	sync.WaitGroup.Wait	1	wg.Wait() // Wait for all workers to finish.
 pkg/epp/flowcontrol/controller/internal/reclamation.go	ReclamationController.sweepTimeoutsLocked	range-map	1	for requestID, r := range c.outstanding {
@@ -190,6 +203,7 @@ pkg/epp/framework/interface/datalayer/attributemap.go	Attributes.Keys	sync.Map.R
 pkg/epp/framework/interface/datalayer/registry.go	BuildRegistry	range-map	1	for dk, val := range prod.Produces() {
 pkg/epp/framework/interface/datalayer/registry.go	Registry.ValidateConsumer	range-map	1	for dk, val := range deps.Optional {
 pkg/epp/framework/interface/datalayer/registry.go	Registry.ValidateConsumer	range-map	1	for dk, val := range deps.Required {
+pkg/epp/framework/interface/datalayer/scalar_samples.go	ScalarSample.FreshWithin	time.Since	1	return !s.ScrapeTime.IsZero() && time.Since(s.ScrapeTime) <= maxAge
 pkg/epp/framework/interface/plugin/handle.go	eppHandlePlugins.GetAllPlugins	range-map	1	for _, plugin := range h.plugins {
 pkg/epp/framework/interface/plugin/plugin_state.go	PluginState.Delete	sync.Map.Range	1	stateData.Range(func(k, _ any) bool {
 pkg/epp/framework/interface/plugin/plugin_state_hosted.go	PluginState.rangeLastAccess	sync.Map.Range	1	s.requestToLastAccessTime.Range(f)
