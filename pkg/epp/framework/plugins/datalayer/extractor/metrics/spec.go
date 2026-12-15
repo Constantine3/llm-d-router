@@ -324,7 +324,7 @@ func (spec *Spec) labelsMatch(metricLabels []*dto.LabelPair) bool {
 			return false
 		}
 	}
-	for name, value := range spec.NotLabels {
+	for name, value := range spec.NotLabels { //blis:wallclock-ok an all-of predicate: order-free
 		actual := ""
 		for _, label := range metricLabels {
 			if label.GetName() == name {

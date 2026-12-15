@@ -39,7 +39,7 @@ func ResolveDataProducerPhases(plugins []plugin.Plugin, explicit map[string]fwkr
 			continue
 		}
 		producers = append(producers, producer)
-		for key := range producer.Produces() {
+		for key := range producer.Produces() { //blis:wallclock-ok each key's list is in plugin order
 			producersByKey[key] = append(producersByKey[key], producer)
 		}
 	}
@@ -71,7 +71,7 @@ func ResolveDataProducerPhases(plugins []plugin.Plugin, explicit map[string]fwkr
 		}
 		deps := consumer.Consumes()
 		for _, keys := range []map[plugin.DataKey]any{deps.Required, deps.Optional} {
-			for key := range keys {
+			for key := range keys { //blis:wallclock-ok a reachability closure: the assigned set is order-free
 				for _, producer := range producersByKey[key] {
 					name := producer.TypedName().Name
 					if _, assigned := phases[name]; assigned {

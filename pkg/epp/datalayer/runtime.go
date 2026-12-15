@@ -405,7 +405,7 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 		return err
 	}
 
-	for _, d := range r.dispatchers.Dispatchers() {
+	for _, d := range r.dispatchers.Dispatchers() { //blis:wallclock-ok an embedded router never calls Start (NotifyHosted)
 		if id, ok := d.(*intervalDispatcher); ok {
 			d = id.PollingDispatcher
 		}

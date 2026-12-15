@@ -305,7 +305,7 @@ func (s *HTTPDataSource[T]) Start(ctx context.Context) error {
 		return nil
 	}
 	s.startOnce.Do(func() {
-		go func() {
+		go func() { //blis:wallclock-ok cert watcher; an embedded router never calls Runtime.Start
 			if err := s.certWatcher.Start(ctx); err != nil {
 				log.FromContext(ctx).Error(err, "client certificate watcher stopped", "source", s.typedName)
 			}

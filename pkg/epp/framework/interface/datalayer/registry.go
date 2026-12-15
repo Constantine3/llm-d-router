@@ -85,7 +85,7 @@ func (r *Registry) Keys() []string {
 		return nil
 	}
 	out := make([]string, 0, len(r.entries))
-	for k := range r.entries {
+	for k := range r.entries { //blis:wallclock-ok order unspecified by contract; no non-test caller
 		out = append(out, k)
 	}
 	return out
