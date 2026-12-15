@@ -78,8 +78,13 @@ jobs:
           if [ -n "$unformatted" ]; then echo "not formatted:"; echo "$unformatted"; exit 1; fi
       # pkg/embed includes the embed conformance suite (blisembed/embedtest against pkg/embed.New,
       # RTR-3), the no-github.com/inference-sim/ import test (X7) and the audited plugin lists (RTR-4).
+      # The skip: TestSetBatchRetriedWriteKeepsCaches fails on upstream v1.1.0 itself
+      # (https://github.com/llm-d/llm-d-router/actions/runs/47367720559). The cause is the go-redis
+      # bump v9.22.0 -> v9.24.1 in upstream's release commit 8f40e14e. The test covers the Redis
+      # cross-replica syncer, which pkg/embed refuses (LIF-6). Remove the skip when upstream fixes it:
+      # https://github.com/llm-d/llm-d-router/issues/5366
       - name: Seam, converted packages, the hosting contract and its conformance suite
-        run: go test ./pkg/common/hosting/... ./pkg/embed/... ./pkg/epp/requestcontrol/... ./pkg/epp/scheduling/... ./pkg/epp/datastore/... ./pkg/epp/datalayer/... ./pkg/epp/flowcontrol/... ./pkg/epp/framework/... ./pkg/epp/handlers/... ./cmd/epp/... ./hack/fork-policy/... ./blisembed/...
+        run: go test -skip 'TestSetBatchRetriedWriteKeepsCaches$' ./pkg/common/hosting/... ./pkg/embed/... ./pkg/epp/requestcontrol/... ./pkg/epp/scheduling/... ./pkg/epp/datastore/... ./pkg/epp/datalayer/... ./pkg/epp/flowcontrol/... ./pkg/epp/framework/... ./pkg/epp/handlers/... ./cmd/epp/... ./hack/fork-policy/... ./blisembed/...
       # packages.Load and go list read inputs the test cache does not track.
       - name: Tests that read go list output, uncached (X7 imports, CRD modules)
         run: go test ./pkg/embed/ -run 'TestImportsNoInferenceSimPackage$|TestCRDsMatchModules$' -count=1
