@@ -54,11 +54,12 @@
 #     merges config-time dependencies, Required before Optional. None depends on walk order.
 #   pkg/kvevents subscriber_manager.go, zmq_subscriber.go: the hosted precise-prefix producer takes KV
 #     events through IngestKVEvents and builds no SubscriberManager or ZMQ subscriber (area D hook).
-#   Renamed from v1.0.0 entries, same use and reason: preciseprefixcache matchEndpointBlockKeys
-#     (per-pod sums), handlers/response.go and requestcontrol director/plugin_executor time.Now
-#     (plugin latency metrics, fwkrc -> fwkrh). Areas A and B annotated the other renamed uses
-#     //blis:wallclock-ok in place (tokens.go, datastore Clear, Registry.Keys, types.go,
-#     inflightload, anthropic, the time.Since halves), so their entries are gone.
+#   Renamed from v1.0.0 entries, same use and reason: handlers/response.go and requestcontrol
+#     director/plugin_executor time.Now (plugin latency metrics, fwkrc -> fwkrh). Areas A, B and D
+#     annotated the other renamed uses //blis:wallclock-ok in place (tokens.go, datastore Clear,
+#     Registry.Keys, types.go, inflightload, anthropic, the time.Since halves, preciseprefixcache
+#     matchEndpointBlockKeys), and D runs preciseprefixcache New's indexer.Run on the runtime, so
+#     their entries are gone.
 #   cross_plugin/{p2p,redis} context.AfterFunc (flagged since area B): close on context end, in
 #     the same not-audited and refused syncers as above.
 cmd/epp/runner/config_reload.go	Runner.runConfigWatcher	time.Now	1	started := time.Now()
@@ -308,8 +309,6 @@ pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	Pr
 pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	itemSlice	range-map	1	for _, item := range itemsByHash {
 pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	itemsFromGenerateFeatures	range-map	1	for modality := range mmHashes {
 pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/blockkeys.go	multimodalBlockIndices	range-map	1	for i := range seen {
-pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go	New	go-statement	1	go indexer.Run(ctx)
-pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go	Producer.matchEndpointBlockKeys	range-map	2	for pod, m := range promptMatches {
 pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go	addPodMatch	range-map	1	for tier, count := range b.BlocksByTier {
 pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.coalesceDispatcher	go-statement	1	go func() {
 pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.coalesceDispatcher	time.NewTimer	1	timer = time.NewTimer(p.config.CoalesceWindow)
