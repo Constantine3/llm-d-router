@@ -19,7 +19,9 @@ package requestcontrol
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,6 +31,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -108,4 +111,40 @@ func TestHandleResponseBody_HostedScopesOncePerRequest(t *testing.T) {
 	assert.Same(t, seen[0], seen[2], "the last chunk reads the request's one scope")
 	_, queued := director.responseBodyQueues.Load(reqCtx)
 	assert.False(t, queued, "the end of the stream removes the request's queue")
+}
+
+// frozenTimeRuntime is a hosted runtime whose clock does not move on its own: a timeout from it
+// never fires while the test runs. It counts its WithTimeout, Go and Park calls.
+type frozenTimeRuntime struct {
+	hosting.Runtime
+	timeouts, goCalls, parks *atomic.Int32
+}
+
+func (r frozenTimeRuntime) Hosted() bool { return true }
+func (r frozenTimeRuntime) WithTimeout(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+	r.timeouts.Add(1)
+	return context.WithCancel(parent)
+}
+func (r frozenTimeRuntime) Go(fn func()) {
+	r.goCalls.Add(1)
+	go fn()
+}
+func (r frozenTimeRuntime) Park(func() bool) { r.parks.Add(1) }
+
+// TestDataProducerPluginsWithTimeout_HostedUsesTheRuntime: the producer timeout is on the runtime
+// clock, so a producer that takes wall time but no simulated time is not timed out, and the
+// producer goroutine starts with Runtime.Go and the caller parks before it waits.
+func TestDataProducerPluginsWithTimeout_HostedUsesTheRuntime(t *testing.T) {
+	t.Parallel()
+	rt := frozenTimeRuntime{Runtime: hosting.Real, timeouts: &atomic.Int32{}, goCalls: &atomic.Int32{}, parks: &atomic.Int32{}}
+	ctx := hosting.Into(context.Background(), rt)
+	plugin := &executorMockDataProducerPlugin{name: "slow-on-the-wall", delay: 50 * time.Millisecond}
+
+	err := dataProducerPluginsWithTimeout(ctx, fwkrh.DataProducerExtensionPoint, time.Millisecond,
+		[]fwkrh.DataProducer{plugin}, &fwksched.InferenceRequest{}, nil)
+
+	require.NoError(t, err, "a wall-clock delay must not time out a hosted producer")
+	assert.Equal(t, int32(1), rt.timeouts.Load(), "the timeout must come from Runtime.WithTimeout")
+	assert.Equal(t, int32(1), rt.goCalls.Load(), "the producer goroutine must start with Runtime.Go")
+	assert.Equal(t, int32(1), rt.parks.Load(), "the caller must park before it waits on the producer")
 }
