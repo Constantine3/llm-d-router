@@ -364,7 +364,8 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		}
 		renderer.pluginName = name
 		registerRenderMetrics()
-		for path := range renderer.breakers {
+		for path := range renderer.breakers { //blis:wallclock-ok each path is set on its own
+			renderer.breakers[path].now = hosting.From(ctx).Now
 			renderCircuitOpen.WithLabelValues(PluginType, name, path).Set(0)
 		}
 		legacyMessages, err := configureLegacyMessages(ctx, name, cfg.MessagesRenderMode)

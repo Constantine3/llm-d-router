@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -105,6 +106,7 @@ func newIndexer(tokenProcessor kvblock.TokenProcessor, kvBlockIndex kvblock.Inde
 
 // Run starts the indexer. Blocks until ctx is cancelled.
 func (k *Indexer) Run(ctx context.Context) {
+	hosting.From(ctx).Park(func() bool { return ctx.Err() != nil })
 	<-ctx.Done()
 }
 

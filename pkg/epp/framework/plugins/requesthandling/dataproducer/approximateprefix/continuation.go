@@ -20,6 +20,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -106,12 +107,15 @@ func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.
 // endpoint that served the request, and replaces the prompt's entry in the
 // endpoint's recent window with it. The prefill endpoint of a disaggregated
 // request is not credited.
-func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, response *fwkrh.Response, state *continuationState) {
+func (p *dataProducer) indexContinuation(ctx context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, state *continuationState) {
 	if state == nil || response.Completion == nil || response.TerminationCause != fwkrh.TerminationCauseNatural {
 		return
 	}
 	model, salt, text := request.TargetModel, request.Body.TokenizedRequest.CacheSalt, response.Completion.Text
-	p.wg.Go(func() {
+	rt := hosting.From(ctx)
+	p.wg.Add(1)
+	rt.Go(func() {
+		defer p.wg.Done()
 		keyed := &fwksched.InferenceRequest{
 			TargetModel: model,
 			Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -123,6 +127,7 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 		if len(hashes) == 0 {
 			return
 		}
+		rt.Park(func() bool { return len(state.promptIndexed) > 0 })
 		promptEntry := <-state.promptIndexed
 		p.indexerInst.Add(hashes[0], state.server)
 		if !p.syncerActive() {

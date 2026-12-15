@@ -66,7 +66,7 @@ func (m *instrumentedIndex) Lookup(
 	requestKeys []BlockHash,
 	podIdentifierSet sets.Set[string],
 ) (map[BlockHash][]PodEntry, error) {
-	defer observeLookup(ctx, time.Now())
+	defer observeLookup(ctx, time.Now()) //blis:wallclock-ok a latency metric
 
 	metrics.LookupRequests.Inc()
 
@@ -77,7 +77,7 @@ func (m *instrumentedIndex) Lookup(
 func (m *instrumentedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	defer observeLookup(ctx, time.Now())
+	defer observeLookup(ctx, time.Now()) //blis:wallclock-ok a latency metric
 
 	metrics.LookupRequests.Inc()
 
@@ -87,7 +87,7 @@ func (m *instrumentedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHa
 // observeLookup records a Lookup or WalkKeys duration with the request's trace
 // as an exemplar.
 func observeLookup(ctx context.Context, start time.Time) {
-	metricsutil.ObserveWithTraceExemplar(ctx, metrics.LookupLatency, time.Since(start).Seconds())
+	metricsutil.ObserveWithTraceExemplar(ctx, metrics.LookupLatency, time.Since(start).Seconds()) //blis:wallclock-ok a latency metric
 }
 
 func (m *instrumentedIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {

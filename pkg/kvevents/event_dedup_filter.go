@@ -190,7 +190,7 @@ func (f *eventDedupFilter) filterRemove(
 
 // referenced reports whether any scope of the pod holds a reference to the hash.
 func referenced(pod map[podScope]map[uint64]int, hash uint64) bool {
-	for _, counts := range pod {
+	for _, counts := range pod { //blis:wallclock-ok an existence test
 		if counts[hash] > 0 {
 			return true
 		}

@@ -113,7 +113,7 @@ func newRenderCircuitBreaker(cfg *circuitBreakerConfig) (*renderCircuitBreaker, 
 		consecutiveTimeouts: consecutiveTimeouts,
 		openDuration:        openDuration,
 		maxOpenDuration:     maxOpenDuration,
-		now:                 time.Now,
+		now:                 time.Now, //blis:wallclock-ok NewPlugin sets the runtime clock
 	}, nil
 }
 

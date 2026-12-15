@@ -50,3 +50,22 @@ func IndexShape(parameters []byte) (followsEndpoint bool, entriesPerEndpoint, bl
 	}
 	return c.AutoTune, entries, max(c.BlockSizeTokens, minBlockSizeTokens), minBlockSizeTokens, nil
 }
+
+// IndexCapacityTiers reports which endpoint capacities an index configured with parameters sizes
+// itself from when it follows the endpoint (IndexShape): the HBM tier (CacheNumBlocks blocks of
+// CacheBlockSize tokens) and the offload-extended tier (KvCacheMaxTokenCapacity tokens). The
+// entries for an endpoint are then the larger covered tier in router blocks (makeserver), so a host
+// that remembers prompts for at least as long must size by the same tiers. Parameters are decoded
+// as IndexShape decodes them.
+func IndexCapacityTiers(parameters []byte) (hbm, cpu bool, err error) {
+	c := defaultConfig
+	if len(parameters) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(parameters))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&c); err != nil {
+			return false, false, err
+		}
+	}
+	p := dataProducer{config: c}
+	return p.coversTier(capacityTierHBM), p.coversTier(capacityTierCPU), nil
+}

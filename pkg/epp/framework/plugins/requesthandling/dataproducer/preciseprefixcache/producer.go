@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -136,6 +137,7 @@ type Producer struct {
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool
+	hostedKeys   hostedEngineKeys // blis: hosted.go
 }
 
 // ConfigParser decodes the plugin parameters over their defaults. The loader
@@ -221,9 +223,6 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
 // the plugin via PluginFactory.
 func New(ctx context.Context, name string, config PluginConfig) (*Producer, error) {
-	// TODO(v1.1.0-hosting): under a hosted runtime return newHostedProducer (hosted.go) (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/producer.go:37,186-188).
-	// v1.1.0 also starts `go indexer.Run` and `go speculative.Run` below.
 	if config.TokenProcessorConfig == nil {
 		config.TokenProcessorConfig = kvblock.DefaultTokenProcessorConfig()
 	}
@@ -250,9 +249,9 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	if err != nil {
 		return nil, fmt.Errorf("failed to create kvcache.Indexer: %w", err)
 	}
-	go indexer.Run(ctx)
+	hosting.From(ctx).Go(func() { indexer.Run(ctx) })
 
-	shared := config.KVEventsSourceRef != ""
+	shared := config.KVEventsSourceRef != "" || hosting.From(ctx).Hosted() // blis: a host delivers KV events (hosted.go)
 	var sharedEvents *kvevents.Pool
 	var subscribersManager *kvevents.SubscriberManager
 	if shared {
@@ -290,8 +289,9 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			return nil, err
 		}
 		speculative = kvcache.NewSpeculativeIndex(ttl)
+		speculative.SetClock(hosting.From(ctx).Clock())
 		indexer.SetSpeculativeIndex(speculative)
-		go speculative.Run(ctx)
+		hosting.From(ctx).Go(func() { speculative.Run(ctx) })
 	}
 
 	prefixmetrics.Register()
@@ -409,9 +409,6 @@ func (p *Producer) Consumes() plugin.DataDependencies {
 func (p *Producer) Produce(ctx context.Context,
 	request *scheduling.InferenceRequest, endpoints []scheduling.Endpoint,
 ) error {
-	// TODO(v1.1.0-hosting): call p.expireSpeculative() first (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/producer.go:349). The
-	// speculativeStore field (producer.go:107) is gone: v1.1.0 uses kvcache.SpeculativeIndex.
 	ctx, span := tracing.Tracer(rhplugins.TracerScope).Start(ctx, "produce_precise_prefix_cache",
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)
@@ -450,7 +447,8 @@ func (p *Producer) Produce(ctx context.Context,
 	}
 	keysByFormat := make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(groups))
 	var results []endpointResult
-	for format, group := range groups {
+	for _, format := range sortedFormats(groups) { // blis: a fixed order, not map order (hosted.go)
+		group := groups[format]
 		perPromptKeys, perPromptMMContent, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
@@ -549,7 +547,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 				mmMatches = map[string]int{}
 				mmTokens = map[string]int{}
 			}
-			for pod, m := range promptMatches {
+			for pod, m := range promptMatches { //blis:wallclock-ok per-pod sums
 				mmMatches[pod] += countMMMatchedBlocks(mm.blockIndices, m.MatchedBlocks)
 				mmTokens[pod] += countMMMatchedTokens(mm.features, m.MatchedBlocks, blockSizeTokens)
 			}
@@ -558,7 +556,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 			matches = promptMatches
 			continue
 		}
-		for pod, m := range promptMatches {
+		for pod, m := range promptMatches { //blis:wallclock-ok per-pod sums
 			matches[pod] = addPodMatch(matches[pod], m)
 		}
 	}
@@ -595,7 +593,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 			tiers = map[string]int{} // no match: consumers still read a map
 		} else if scale != 1 {
 			tiers = maps.Clone(tiers)
-			for tier, count := range tiers {
+			for tier, count := range tiers { //blis:wallclock-ok per-tier scaling
 				tiers[tier] = count * scale
 			}
 		}

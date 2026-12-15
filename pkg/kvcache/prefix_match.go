@@ -435,7 +435,7 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 	a, _ := accumulatorPool.Get().(*prefixAccumulator)
 	a.weights, a.tailOnly, a.filter = ts.weights, ts.tailOnly, filter
 	a.hints, a.hintReach, a.hintLive, a.unbound, a.pos = hints, 0, 0, 0, 0
-	for _, length := range hints {
+	for _, length := range hints { //blis:wallclock-ok a maximum
 		a.hintReach = max(a.hintReach, length)
 	}
 	a.hintSlots = a.hintSlots[:0]
@@ -607,7 +607,7 @@ func (a *prefixAccumulator) foldHints() {
 		// Hinted pods are distinct, so only the slots entries created can
 		// already belong to one.
 		fromEntries := len(a.slots)
-		for pod, length := range a.hints {
+		for pod, length := range a.hints { //blis:wallclock-ok slot order is internal; result() is keyed by pod
 			h := hintSlot{slot: -1, length: length, bound: true}
 			for i := range a.slots[:fromEntries] {
 				if a.slots[i].pod == pod {

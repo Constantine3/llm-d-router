@@ -651,7 +651,7 @@ func (m *InMemoryIndex) removeIfEmptyLocked(requestKey BlockHash, cause promethe
 func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Clear")
 
-	start := time.Now()
+	start := time.Now() //blis:wallclock-ok a duration metric
 
 	// A pod is interned by its first Add and never released.
 	m.pods.mu.Lock()
@@ -690,7 +690,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 		m.mu.Unlock()
 	}
 
-	metrics.IndexClearDuration.Observe(time.Since(start).Seconds())
+	metrics.IndexClearDuration.Observe(time.Since(start).Seconds()) //blis:wallclock-ok a duration metric
 	m.reportResidency()
 	traceLogger.Info("cleared pod from index", "pod", podIdentifier)
 	return nil

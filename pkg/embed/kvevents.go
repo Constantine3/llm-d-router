@@ -157,9 +157,9 @@ func blockStored(e contract.BlockStored, engine string) (*kvevents.BlockStoredEv
 	if len(e.Tokens) > 0 {
 		out.Tokens = e.Tokens
 	}
-	// llm-d's vLLM adapter reads lora_name and the pool takes it as the model of the blocks; its
-	// SGLang adapter reads lora_id only, so SGLang's name is not carried.
-	if e.LoRAName != "" && engine == contract.EngineVLLM {
+	// llm-d's vLLM and SGLang adapters both read lora_name, and the pool takes it as the model of
+	// the blocks.
+	if e.LoRAName != "" {
 		name := e.LoRAName
 		out.LoraName = &name
 	}

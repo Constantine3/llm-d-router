@@ -671,7 +671,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	if params == nil {
 		params = map[string]any{}
 	}
-	params[reqcommon.FieldRemoteKVSource] = reqcommon.P2PPeerParams(uuid.NewString(), best.address, best.p2pPort)
+	params[reqcommon.FieldRemoteKVSource] = reqcommon.P2PPeerParams(uuid.NewString(), best.address, best.p2pPort) //blis:wallclock-ok a transfer ID in the forwarded body; no decision reads it
 	if !setKVTransferParams(request.Body, params) {
 		// A body a parser kept as raw bytes cannot carry the source, and the
 		// header must not announce one the body does not hold.

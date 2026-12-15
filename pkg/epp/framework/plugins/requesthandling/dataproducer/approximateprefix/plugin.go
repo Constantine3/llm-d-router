@@ -27,11 +27,11 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
@@ -270,9 +270,7 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 		recent:                newRecentWindow(maxSynced),
 	}
 
-	// TODO(v1.1.0-hosting): start with hosting.From(ctx).Go (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/plugin.go:30,192).
-	go p.CleanUpInactivePods(ctx, handle)
+	hosting.From(ctx).Go(func() { p.CleanUpInactivePods(ctx, handle) })
 
 	return p, nil
 }
@@ -318,17 +316,16 @@ func (p *dataProducer) peerImportOffPath() bool {
 
 // CleanUpInactivePods starts a goroutine that periodically removes inactive pods from the indexer.
 func (p *dataProducer) CleanUpInactivePods(ctx context.Context, handle plugin.Handle) {
-	// TODO(v1.1.0-hosting): ticker from rt.Clock().NewTicker, rt.Park before the select, case
-	// <-ticker.C() (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/plugin.go:199-208).
-	ticker := time.NewTicker(podActiveCheckInterval)
+	rt := hosting.From(ctx)
+	ticker := rt.Clock().NewTicker(podActiveCheckInterval)
 	defer ticker.Stop()
 
 	for {
+		rt.Park(func() bool { return ctx.Err() != nil || len(ticker.C()) > 0 })
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.C():
 			p.removeInactivePods(ctx, handle.PodList())
 		}
 	}
@@ -545,13 +542,13 @@ func (p *dataProducer) mergedKeys(endpointID string) *mergedKeySet {
 func (s *mergedKeySet) pruneAndDiff(active map[string]struct{}) map[string]struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for k := range s.keys {
+	for k := range s.keys { //blis:wallclock-ok a set difference
 		if _, ok := active[k]; !ok {
 			delete(s.keys, k)
 		}
 	}
 	novel := make(map[string]struct{})
-	for k := range active {
+	for k := range active { //blis:wallclock-ok a set difference
 		if _, ok := s.keys[k]; !ok {
 			novel[k] = struct{}{}
 		}
@@ -664,9 +661,9 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 
 	// Update indexer asynchronously to avoid blocking the request path. The
 	// cell guards against a rollback that lands before this goroutine runs.
-	// TODO(v1.1.0-hosting): p.wg.Add(1) and hosting.From(ctx).Go with defer p.wg.Done() (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/plugin.go:310-312).
-	p.wg.Go(func() {
+	p.wg.Add(1)
+	hosting.From(ctx).Go(func() {
+		defer p.wg.Done()
 		var decodeEntry []blockHash
 		if promptIndexed != nil {
 			defer func() { promptIndexed <- decodeEntry }()
@@ -738,7 +735,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	continuation, _ := plugin.ReadPluginStateKey[*continuationState](p.pluginState, request.RequestID, continuationStateKey)
 	p.pluginState.Delete(request.RequestID)
 	if !responseFailed(response) {
-		p.indexContinuation(request, response, continuation)
+		p.indexContinuation(ctx, request, response, continuation)
 		return
 	}
 
