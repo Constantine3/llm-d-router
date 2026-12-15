@@ -46,12 +46,14 @@ func TestTokenProducerRefusalTracksThePlugin(t *testing.T) {
 			cancel()
 			t.Fatalf("%s: the real plugin does not build: %v", params, err)
 		}
-		started := probeLoops() > before
+		// The go statement registers the goroutine before PluginFactory returns, so a new probe
+		// loop is in this dump; probeLoops also counts it before it has started to run.
+		started := newLoops(before, probeLoops()) > 0
 		cancel()
 		if started != on {
 			t.Fatalf("%s: the real plugin started its probe loop = %v, want %v", params, started, on)
 		}
-		for deadline := time.Now().Add(5 * time.Second); probeLoops() > before; time.Sleep(time.Millisecond) {
+		for deadline := time.Now().Add(5 * time.Second); newLoops(before, probeLoops()) > 0; time.Sleep(time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("the probe loop did not stop")
 			}
@@ -68,14 +70,39 @@ func TestTokenProducerRefusalTracksThePlugin(t *testing.T) {
 	}
 }
 
-// probeLoops counts the goroutines running the token-producer's model-limit probe loop.
-func probeLoops() int {
+// probeLoops returns the IDs of the goroutines that run the token-producer's model-limit probe
+// loop. A goroutine that has not run yet shows only the wrapper of NewPlugin's go statement, so
+// that frame counts too; it is NewPlugin's only go statement.
+func probeLoops() map[string]bool {
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return strings.Count(string(buf[:n]), "tokenizer.(*discoveredEndpointPicker).watchModelLimits(")
+			buf = buf[:n]
+			break
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+	ids := map[string]bool{}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if !strings.Contains(g, "tokenizer.(*discoveredEndpointPicker).watchModelLimits(") &&
+			!strings.Contains(g, "tokenizer.NewPlugin.gowrap") {
+			continue
+		}
+		if id, _, ok := strings.Cut(strings.TrimPrefix(g, "goroutine "), " "); ok {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+// newLoops counts the probe loops in now that are not in before.
+func newLoops(before, now map[string]bool) int {
+	n := 0
+	for id := range now {
+		if !before[id] {
+			n++
+		}
+	}
+	return n
 }
