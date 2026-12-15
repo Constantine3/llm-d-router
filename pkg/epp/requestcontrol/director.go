@@ -805,10 +805,18 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 
 	if totalWeight == 0 {
 		// If total weight is 0, distribute evenly
-		return models[modelRewriteIntN(ctx, len(models))].ModelRewrite //#nosec G404 -- model traffic split, not security-sensitive
+		if rt := hosting.From(ctx); rt.Hosted() { // a hosted router draws from the runtime's stream
+			return models[rt.Rand("model-rewrite").IntN(len(models))].ModelRewrite
+		}
+		return models[rand.Intn(len(models))].ModelRewrite //#nosec G404 -- model traffic split, not security-sensitive //blis:wallclock-ok the hosted branch above draws from the runtime
 	}
 
-	randomNum := modelRewriteIntN(ctx, int(totalWeight)) //#nosec G404 -- model traffic split, not security-sensitive
+	var randomNum int
+	if rt := hosting.From(ctx); rt.Hosted() { // a hosted router draws from the runtime's stream
+		randomNum = rt.Rand("model-rewrite").IntN(int(totalWeight))
+	} else {
+		randomNum = rand.Intn(int(totalWeight)) //#nosec G404 -- model traffic split, not security-sensitive //blis:wallclock-ok the hosted branch draws from the runtime
+	}
 	var currentWeight int32
 	for _, model := range models {
 		if model.Weight != nil {
@@ -851,7 +859,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	// PreRequest plugins and the response hooks read the result, so it lists
 	// only the endpoints that get the request.
 	primaryResult.TargetEndpoints = targets
-	for profileName, profileResult := range result.ProfileResults {
+	for profileName, profileResult := range result.ProfileResults { //blis:wallclock-ok each profile is deduplicated on its own
 		if profileName == result.PrimaryProfileName || profileResult == nil || !slices.ContainsFunc(profileResult.TargetEndpoints, rankByHeader) {
 			continue
 		}
@@ -1061,11 +1069,9 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 		d.runResponseBodyPlugins(ctx, plugins, response, reqCtx.TargetPod)
 		reqCtx.Response.DynamicMetadata = response.DynamicMetadata
 	} else if hosting.From(ctx).Hosted() {
-		// A hosted runtime orders every call itself, so chunks run inline in arrival order.
-		// TODO(v1.1.0-hosting): v1.1.0 scopes the streaming plugins once per request (the queue's
-		// q.plugins); this scopes them per chunk. Re-apply the hook so the scope is built once
-		// (v1.0.0-blis.7 requestcontrol/director.go:648-650).
-		d.runResponseBodyPlugins(ctx, d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest), response, reqCtx.TargetPod)
+		// A hosted runtime orders every call itself, so chunks run inline in arrival order, on the
+		// request's queue scope as upstream's worker would.
+		d.runResponseBodyPlugins(ctx, d.loadOrCreateResponseBodyQueue(ctx, reqCtx).plugins, response, reqCtx.TargetPod)
 	} else {
 		// Get or create the async queue for this request.
 		work := responseBodyWork{
@@ -1094,6 +1100,10 @@ func (d *Director) loadOrCreateResponseBodyQueue(ctx context.Context, reqCtx *ha
 	if loaded {
 		return val.(*responseBodyQueue)
 	}
+	if hosting.From(ctx).Hosted() { // HandleResponseBody runs the chunks inline; no worker drains q
+		close(q.done)
+		return q
+	}
 	go d.processResponseBodyQueue(q)
 	return q
 }
@@ -1116,7 +1126,7 @@ func (d *Director) GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata {
 	if len(pods) == 0 {
 		return nil
 	}
-	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive
+	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive //blis:wallclock-ok a hosted router refuses WebSocket upgrades before this draw (handlers/request.go)
 	return pods[number].GetMetadata()
 }
 
@@ -1154,7 +1164,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.PreRequestExtensionPoint, plugin, request)
 		before := time.Now()
 		err := plugin.PreRequest(ctx, scopedRequest, schedulingResult)
-		metrics.RecordPluginProcessingLatency(fwkrh.PreRequestExtensionPoint, name.Type, name.Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(fwkrh.PreRequestExtensionPoint, name.Type, name.Name, time.Since(before)) //blis:wallclock-ok plugin latency metric; no decision reads it
 		if err == nil {
 			err = violations.Write()
 		}
@@ -1191,7 +1201,7 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		if err := plugin.RequestHeader(ctx, scopedRequest); err != nil {
 			return err
 		}
-		metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before)) //blis:wallclock-ok plugin latency metric; no decision reads it
 		if err := violations.Write(); err != nil {
 			return errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
 		}
@@ -1241,7 +1251,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	// Once the request's context is done, no further producer is started.
 	var errs []error
 	markMissing := func(p fwkrh.DataProducer) {
-		for key := range p.Produces() {
+		for key := range p.Produces() { //blis:wallclock-ok inserts into a set
 			missing[key.String()] = struct{}{}
 		}
 	}
@@ -1275,7 +1285,7 @@ func missingRequiredInput(p fwkrh.DataProducer, missing map[string]struct{}) (st
 	if !ok {
 		return "", false
 	}
-	for key := range consumer.Consumes().Required {
+	for key := range consumer.Consumes().Required { //blis:wallclock-ok the skip is order-free; the order picks only the key the error names
 		if _, ok := missing[key.String()]; ok {
 			return key.String(), true
 		}
@@ -1336,7 +1346,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
 		denyReason := plugin.Admit(ctx, scopedRequest, scopedEndpoints)
-		metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before)) //blis:wallclock-ok plugin latency metric; no decision reads it
 		if denyReason != nil {
 			if debugEnabled {
 				loggerDebug.Info("Admit plugin denied the request", "plugin", name, "reason", denyReason.Error())
@@ -1376,7 +1386,7 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
 		before := time.Now()
 		plugin.ResponseHeader(ctx, scopedRequest, response, targetEndpoint)
-		metrics.RecordPluginProcessingLatency(fwkrh.ResponseReceivedExtensionPoint, name.Type, name.Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(fwkrh.ResponseReceivedExtensionPoint, name.Type, name.Name, time.Since(before)) //blis:wallclock-ok plugin latency metric; no decision reads it
 		if debugEnabled {
 			loggerDebug.Info("Completed running ResponseReceived plugin successfully", "plugin", name)
 		}
@@ -1434,7 +1444,7 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedRe
 		}
 		before := time.Now()
 		plugin.ResponseBody(ctx, scoped[i].request, response, targetEndpoint)
-		scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
+		scoped[i].latencyObserver.Observe(time.Since(before).Seconds()) //blis:wallclock-ok plugin latency metric; no decision reads it
 		if traceEnabled {
 			loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
 		}
