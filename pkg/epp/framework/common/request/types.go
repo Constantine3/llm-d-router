@@ -897,7 +897,7 @@ func (r *GenerateRequest) String() string {
 	mmHashes := "{}"
 	if r.Features != nil && len(r.Features.MMHashes) > 0 {
 		keys := make([]string, 0, len(r.Features.MMHashes))
-		for k := range r.Features.MMHashes {
+		for k := range r.Features.MMHashes { //blis:wallclock-ok the keys are sorted below
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
@@ -950,7 +950,7 @@ func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) {
 		return
 	}
 	ranges := make(map[string][]kvblock.PlaceholderRange, len(features.MMPlaceholders))
-	for modality, placeholders := range features.MMPlaceholders {
+	for modality, placeholders := range features.MMPlaceholders { //blis:wallclock-ok builds a map
 		out := make([]kvblock.PlaceholderRange, len(placeholders))
 		for i, placeholder := range placeholders {
 			out[i] = kvblock.PlaceholderRange{Offset: placeholder.Offset, Length: placeholder.Length}

@@ -21,10 +21,10 @@ import (
 	"context"
 	"net"
 	"sync"
-	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -118,12 +118,10 @@ func (p *RequestEvictor) PreRequest(
 
 	evictCh := make(chan struct{})
 
-	// TODO(v1.1.0-hosting): DispatchTime from hosting.Now(ctx) (v1.0.0-blis.7
-	// pkg/epp/flowcontrol/eviction/request_evictor.go:124).
 	item := &flowcontrol.EvictionItem{
 		RequestID:      requestID,
 		Priority:       request.Objectives.Priority,
-		DispatchTime:   time.Now(),
+		DispatchTime:   hosting.Now(ctx),
 		TargetURL:      "http://" + net.JoinHostPort(metadata.GetIPAddress(), metadata.GetPort()),
 		Request:        request,
 		TargetEndpoint: metadata,
@@ -136,10 +134,7 @@ func (p *RequestEvictor) PreRequest(
 	// Bind untrack to the request context's lifetime as a safety net. If the client disconnects and
 	// ResponseBody(EndOfStream) never fires, the callback still cleans up the request. It also runs
 	// after a normal completion, which is safe because cleanupRequest is idempotent.
-	// TODO(v1.1.0-hosting): v1.0.0-blis.7 ran this cleanup on rt.Go with rt.Park
-	// (pkg/epp/flowcontrol/eviction/request_evictor.go:137-142); v1.1.0 uses context.AfterFunc, whose
-	// callback runs on its own goroutine: route it through the runtime.
-	context.AfterFunc(ctx, func() { p.cleanupRequest(requestID) })
+	hosting.AfterFunc(ctx, func() { p.cleanupRequest(requestID) })
 
 	log.FromContext(ctx).V(logutil.DEBUG).Info("Tracked in-flight request",
 		"requestID", requestID,

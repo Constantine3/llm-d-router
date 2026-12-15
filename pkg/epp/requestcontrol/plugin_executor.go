@@ -26,6 +26,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -68,7 +69,7 @@ func runProducers(ctx context.Context, extensionPoint string, invocations []prod
 		plugin := inv.plugin
 		before := time.Now()
 		err := plugin.Produce(ctx, inv.request, inv.endpoints)
-		metrics.RecordPluginProcessingLatency(extensionPoint, plugin.TypedName().Type, plugin.TypedName().Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(extensionPoint, plugin.TypedName().Type, plugin.TypedName().Name, time.Since(before)) //blis:wallclock-ok plugin latency metric; no decision reads it
 		if err != nil {
 			return fmt.Errorf("DataProducer %q failed: %w", plugin.TypedName().String(), err)
 		}
@@ -100,19 +101,19 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	// sync.Map before launching it so any cancellation-aware producer finishing
 	// a write cannot race with scheduling over lazy store initialization.
 	request.InitializeAttributeStore()
-	// TODO(v1.1.0-hosting): rt.WithTimeout, rt.Go for the producer goroutine and rt.Park before the
-	// select (v1.0.0-blis.7 pkg/epp/requestcontrol/plugin_executor.go:28,101-111).
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	rt := hosting.From(ctx)
+	ctx, cancel := rt.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	invocations := scopeProducers(ctx, extensionPoint, plugins, request, endpoints)
 	errCh := make(chan error, 1)
 	release := fwkrequest.RetainRequestBody(ctx)
-	go func() {
+	rt.Go(func() {
 		defer release()
 		errCh <- runProducers(ctx, extensionPoint, invocations)
-	}()
+	})
 
+	rt.Park(func() bool { return len(errCh) > 0 || ctx.Err() != nil })
 	select {
 	case err := <-errCh:
 		return err

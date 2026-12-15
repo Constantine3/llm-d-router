@@ -164,8 +164,3 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 
 	return podFilteredList
 }
-
-// TODO(v1.1.0-hosting): v1.1.0 deleted CachedEndpointCandidates, whose TTL and cleanup ran on the
-// runtime clock and rt.Every (v1.0.0-blis.7
-// pkg/epp/requestcontrol/candidates.go:32,202,222,226,241,252,265,323). Nothing to re-apply here;
-// check that no v1.1.0 replacement caches on the wall clock.

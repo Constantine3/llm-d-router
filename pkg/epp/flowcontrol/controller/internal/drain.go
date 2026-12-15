@@ -191,7 +191,7 @@ func (e *drainEstimator) syncBusy(priorities []int, registry contracts.FlowRegis
 	globalNowBusy := anyBandBusy || (!poolEmpty && globalLen > 0)
 	e.global.sync(globalNowBusy, now)
 
-	for p := range e.perBand {
+	for p := range e.perBand { //blis:wallclock-ok deletes each stale band on its own; order is not read
 		if !slices.Contains(priorities, p) {
 			delete(e.perBand, p)
 		}

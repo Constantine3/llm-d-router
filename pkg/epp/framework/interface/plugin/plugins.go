@@ -163,7 +163,7 @@ func MatchKeys(requiredKeys ...string) func(attrs map[string]string) error {
 // pairs are present and equal in the producer's Attributes map.
 func MatchKeyValues(expected map[string]string) func(attrs map[string]string) error {
 	keys := make([]string, 0, len(expected))
-	for k := range expected {
+	for k := range expected { //blis:wallclock-ok the keys are sorted below
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)

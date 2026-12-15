@@ -170,7 +170,7 @@ func (w *prefillWatch) lookup(endpoint, stamp string) []*pendingPrefill {
 		return nil
 	}
 	out := make([]*pendingPrefill, 0, len(requests))
-	for _, pending := range requests {
+	for _, pending := range requests { //blis:wallclock-ok each pending request is completed on its own; the caller's updates commute
 		out = append(out, pending)
 	}
 	return out
@@ -224,7 +224,7 @@ func sessionStamp(request *fwksched.InferenceRequest) (stamp string, own, ok boo
 	if s, found := payload[sessionIDField].(string); found && s != "" {
 		return s, false, true
 	}
-	for key, value := range request.Headers {
+	for key, value := range request.Headers { //blis:wallclock-ok HandleRequestHeaders lowercases the keys, so at most one matches
 		if value != "" && strings.EqualFold(key, sessionIDHeader) {
 			return value, false, true
 		}
@@ -277,7 +277,7 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 		pending.prompts = append(pending.prompts, prompt.TokenIDs)
 	}
 	prefillProfile := result.PrefillProfileName
-	for profileName, endpoint := range targets {
+	for profileName, endpoint := range targets { //blis:wallclock-ok builds the set of endpoints to watch; order is not read
 		if profileName == prefillProfile {
 			continue
 		}
@@ -339,7 +339,7 @@ func (p *InFlightLoadProducer) onPrefillComplete(ctx context.Context, requestID 
 		prefillCompletions.WithLabelValues(p.typedName.Name, signal).Inc()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Prefill complete", "requestID", requestID, "signal", signal)
 	}
-	for profileName, profileResult := range result.ProfileResults {
+	for profileName, profileResult := range result.ProfileResults { //blis:wallclock-ok per-profile releases commute
 		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
 			continue
 		}

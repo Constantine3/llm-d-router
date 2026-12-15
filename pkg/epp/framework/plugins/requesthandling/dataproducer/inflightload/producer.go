@@ -27,10 +27,10 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -147,6 +147,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
 		completionTracker:         newCompletionTracker(),
+		rt:                        hosting.From(ctx),
 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
@@ -183,6 +184,7 @@ type InFlightLoadProducer struct {
 	tokenTracker             *concurrencyTracker
 	pendingTracker           *concurrencyTracker
 	completionTracker        *completionTracker
+	rt                       hosting.Runtime // the clock of the completion rate; see now
 	tokenEstimator           TokenEstimator
 	addEstimatedOutputTokens bool
 	PluginState              *fwkplugin.PluginState
@@ -388,7 +390,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 				Requests:             p.requestTracker.get(endpointID),
 				Tokens:               p.tokenTracker.get(endpointID),
 				PendingRequests:      p.pendingTracker.get(endpointID),
-				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
+				CompletionsPerSecond: p.completionTracker.rate(endpointID, p.now()),
 			}
 		},
 		Aggregate: func(values []any) any {
@@ -444,7 +446,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 					Tokens:               p.GetTokens(id),
 					Requests:             p.GetRequests(id),
 					PendingRequests:      p.pendingTracker.get(id),
-					CompletionsPerSecond: window.rate(time.Now()),
+					CompletionsPerSecond: window.rate(p.now()),
 				}
 			},
 		})
@@ -675,7 +677,7 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// unless another profile of the request also uses it.
 	if resp.StartOfStream {
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); ok && !usedByOtherProfile(result, eid) {
-			p.completionTracker.record(eid, time.Now())
+			p.completionTracker.record(eid, p.now())
 		}
 		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
 	}
@@ -736,10 +738,10 @@ func isImageGeneration(request *fwksched.InferenceRequest) bool {
 // request was sent to, except the prefill endpoint, which finishes at the first
 // chunk. An endpoint chosen by several profiles is counted once.
 func (p *InFlightLoadProducer) recordEndOfStreamCompletions(result *fwksched.SchedulingResult) {
-	now := time.Now()
+	now := p.now()
 	var buf [4]string
 	recorded := buf[:0]
-	for profileName, profileResult := range result.ProfileResults {
+	for profileName, profileResult := range result.ProfileResults { //blis:wallclock-ok one record per distinct endpoint at one time
 		if profileName == result.PrefillProfileName {
 			continue
 		}
@@ -755,7 +757,7 @@ func (p *InFlightLoadProducer) recordEndOfStreamCompletions(result *fwksched.Sch
 // usedByOtherProfile reports whether a profile other than prefill sent the
 // request to the endpoint.
 func usedByOtherProfile(result *fwksched.SchedulingResult, endpointID string) bool {
-	for profileName, profileResult := range result.ProfileResults {
+	for profileName, profileResult := range result.ProfileResults { //blis:wallclock-ok an existence test
 		if profileName == result.PrefillProfileName {
 			continue
 		}

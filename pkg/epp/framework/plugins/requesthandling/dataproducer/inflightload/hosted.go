@@ -14,23 +14,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package requestcontrol
+package inflightload
 
 import (
-	"context"
-	"math/rand"
+	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 )
 
-const modelRewriteRandStream = "model-rewrite"
-
-// modelRewriteIntN draws the model-rewrite traffic split: from the hosted runtime's
-// "model-rewrite" stream when hosted, otherwise from the process-wide math/rand source as
-// upstream does.
-func modelRewriteIntN(ctx context.Context, n int) int {
-	if rt := hosting.From(ctx); rt.Hosted() {
-		return rt.Rand(modelRewriteRandStream).IntN(n)
+// now is the time on the producer's runtime clock. The completion rate it feeds is read by the
+// scorers and filters (prefix-cache affinity among them), so it must follow a hosted clock. A
+// producer built without the factory has no runtime and reads the real clock, as upstream does.
+func (p *InFlightLoadProducer) now() time.Time {
+	if p.rt == nil {
+		return hosting.Real.Now()
 	}
-	return rand.Intn(n) //#nosec G404 -- model traffic split, not security-sensitive
+	return p.rt.Now()
 }

@@ -162,7 +162,7 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 }
 
 func isEventStream(headers map[string]string) bool {
-	for k, v := range headers {
+	for k, v := range headers { //blis:wallclock-ok an existence test
 		if !strings.EqualFold(k, reqcommon.HeaderContentType) {
 			continue
 		}

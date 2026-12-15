@@ -36,7 +36,7 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 		return nil, errors.New("request body is not a JSON object")
 	}
 	parsed := make(map[string]any, len(fields))
-	for k, v := range fields {
+	for k, v := range fields { //blis:wallclock-ok builds a map; with two bad fields only the error text depends on order
 		if _, ok := inspected[k]; !ok {
 			parsed[k] = v
 			continue
