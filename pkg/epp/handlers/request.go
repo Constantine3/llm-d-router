@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -36,6 +35,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -44,9 +44,7 @@ import (
 )
 
 func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
-	// TODO(v1.1.0-hosting): RequestReceivedTimestamp from hosting.Now(ctx) (v1.0.0-blis.7
-	// pkg/epp/handlers/request.go:35,41).
-	reqCtx.RequestReceivedTimestamp = time.Now()
+	reqCtx.RequestReceivedTimestamp = hosting.Now(ctx)
 
 	// Responders run before the EndOfStream fallback so they can intercept bodyless
 	// GETs (e.g. /v1/models) that would otherwise be routed to a random endpoint.
@@ -71,6 +69,9 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		// past admission control.
 		if envoy.ExtractHeaderValue(req, ":method") != http.MethodGet {
 			return errcommon.Error{Code: errcommon.BadRequest, Msg: "WebSocket upgrade requires the GET method"}
+		}
+		if hosting.From(ctx).Hosted() { // the random pick draws from the process-wide source
+			return errcommon.Error{Code: errcommon.Internal, Msg: "a hosted router does not route WebSocket upgrades"}
 		}
 		// The session needs one pod for its lifetime, and that pod must serve
 		// decode; a prefill-only pod fails every session after the handshake.
@@ -146,8 +147,9 @@ func isWebSocketUpgrade(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
 }
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
-	// TODO(v1.1.0-hosting): a hosted router refuses bodyless requests, since GetRandomEndpoint draws
-	// from the process-wide source (v1.0.0-blis.7 pkg/epp/handlers/request.go:73-75).
+	if hosting.From(ctx).Hosted() { // the random pick draws from the process-wide source
+		return errcommon.Error{Code: errcommon.Internal, Msg: "a hosted router does not route bodyless requests"}
+	}
 	return s.fallbackToEndpoint(ctx, reqCtx, s.director.GetRandomEndpoint(), requestSize)
 }
 

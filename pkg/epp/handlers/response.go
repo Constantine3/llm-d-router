@@ -101,7 +101,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	} else if len(parseBytes) > 0 || endOfStream {
 		before := time.Now()
 		parsedResp, err = parser.ParseResponse(ctx, parseBytes, reqCtx.Response.Headers, endOfStream)
-		elapsed := time.Since(before).Seconds()
+		elapsed := time.Since(before).Seconds() //blis:wallclock-ok parser latency metric; no decision reads it
 		if reqCtx.responseParserLatencyObserver == nil {
 			name := parser.TypedName()
 			reqCtx.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
