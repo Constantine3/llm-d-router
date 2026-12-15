@@ -1189,3 +1189,50 @@ Also:
 - `TestSetBatchRetriedWriteKeepsCaches` (redis, off path) fails here and also on a clean v1.1.0 checkout: upstream issue, not a fork regression.
 
 TODO count by area: A 5, B 11, C 7, D 9, E 3, F 0 (total 35).
+
+## Integration 1 (A, B, C, F, replay)
+
+Merges on `upgrade/v1.1.0`, in this order, each `--no-ff`:
+
+- `91f7eb0f` Merge area F: hosting-lint baseline (area/F `dccb5773`)
+- `8f1c2a33` Merge area A: datalayer (area/A `ad7832fc`)
+- `d8f716cb` Merge area C: scheduling (area/C `569f98af`)
+- `6c8dc026` Merge area B: flowcontrol, requestcontrol, handlers, hosting.AfterFunc (area/B `b1ae260c`)
+- `8e0f5c4e` hosting-lint: reconcile the baseline after the merges
+- `5264f60d` embed: replay router decisions (cherry-pick of `919d1073`, adapted)
+
+Conflicts:
+
+- No textual conflict. Only area F edits `hack/hosting-lint/baseline.txt`; A, B and C annotate in place.
+- Semantic, resolved in `8e0f5c4e`. After the merges the lint reported 15 stale entries. Each is a use that
+  A or B now annotates `//blis:wallclock-ok` (tokens.go ReferencesFile, datastore Clear, Registry.Keys,
+  types.go x2, inflightload recordEndOfStreamCompletions, anthropic isEventStream, the time.Since half of
+  handlers/response.go and of director.go x5 and plugin_executor.go runProducers), or code B moved
+  (`director_hosted.go` modelRewriteIntN). Removed all 15 and updated the "Renamed from v1.0.0" comment.
+- Semantic: area B's new `context.AfterFunc` rule flags 4 uses. Two are in the p2p and redis syncers, which
+  area F already baselines (not audited, refused): added to the baseline with that reason. The two in
+  `cmd/epp/runner` stay for area E.
+- Replay test: v1.1.0 moved the request body types from `framework/interface/requesthandling` to
+  `framework/common/request`. Changed only the import (alias `fwkrh` -> `fwkrequest`, 4 lines).
+
+Gates (GOTOOLCHAIN=go1.27.4, at `5264f60d`):
+
+- `go build ./...`: pass. `go vet ./...`: pass.
+- `go run ./hack/hosting-lint`: fails, 33 new uses, 0 stale. By owner: D 28 (approximateprefix 6, kvcache 5,
+  kvcache/kvblock 5, preciseprefixcache 4, tokenizer 3, kvevents 3, kvevents/engineadapter 1, p2psource 1);
+  E 3 (cmd/epp/runner 2 AfterFunc, config/loader defaults.go 1); left in finished areas' packages, not
+  baselined by F and not cleared by the area: B 1 (`flowcontrol/controller/controller.go` NewFlowController
+  `go publisher.Run`), A 1 (`interface/datalayer/scalar_samples.go` ScalarSample.FreshWithin `time.Since`).
+- `go run ./hack/hosting-lint -budget`: fails, 721 of 610 changed upstream lines in 65 files. Base (F) 464;
+  A adds 131, B 101, C 25. Largest: `datalayer/collector.go` 98, `requestcontrol/director.go` 39.
+- `go test -race` on the area packages: 78 packages ok, 0 data races. One failure,
+  `cross_plugin/redis` TestSetBatchRetriedWriteKeepsCaches: the known upstream failure (clean v1.1.0 too).
+- `go test ./pkg/embed/... ./blisembed/...`: blisembed and blisembed/embedtest ok. pkg/embed fails 42 top-level
+  tests. 41 fail identically on the base (area/F worktree); the new one is TestDecisionReplay. Causes:
+  `systemone-parser` "has not been audited for the hosting runtime" (area E, pkg/embed/support.go);
+  precise-prefix-cache-producer refuses the non-loopback zmqEndpoint (area D); classify_test.go misses the
+  v1.1.0 drop reasons rejected-size-limit, rejected-over-quota, rejected-flow-limit (area E);
+  TestEventBatchMatchesLLMDAdapters SGLang lora case (area D).
+- Replay test (X4): all 21 cases fail when building the hosted router (`systemone-parser` not audited),
+  so 0 hosted decisions are compared and the corpus check reports 21 states, want at least 100. It needs
+  area E. Not forced to pass.
