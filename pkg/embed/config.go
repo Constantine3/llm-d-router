@@ -295,10 +295,15 @@ func approxIndexFacts(name string, params map[string]any) contract.ApproxPrefixI
 	}
 	follows, entries, block, floor, err := approximateprefix.IndexShape(raw)
 	if err != nil {
+		raw = nil
 		follows, entries, block, floor, _ = approximateprefix.IndexShape(nil)
 	}
-	return contract.ApproxPrefixIndex{Name: name, FollowsEndpoint: follows, EntriesPerEndpoint: entries,
+	ix := contract.ApproxPrefixIndex{Name: name, FollowsEndpoint: follows, EntriesPerEndpoint: entries,
 		BlockTokens: block, MinBlockTokens: floor}
+	if follows {
+		ix.FollowsHBM, ix.FollowsOffload, _ = approximateprefix.IndexCapacityTiers(raw) // raw decoded above
+	}
+	return ix
 }
 
 // sessionIdentityFacts are the places a session plugin reads the session identifier: one per
