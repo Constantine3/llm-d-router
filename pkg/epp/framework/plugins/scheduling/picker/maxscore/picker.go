@@ -108,9 +108,7 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	// RotateScoredEndpoints provides deterministic round-robin tie-breaking
 	// for equal-score candidates. Rotating within each equal-score tier ensures
 	// traffic is distributed evenly without distortion from lower-scoring endpoints.
-	// TODO(v1.1.0-hosting): use picker.RandFor(ctx) instead of picker.PickerRand (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/scheduling/picker/maxscore/picker.go:108).
-	counter := picker.PickerRand.NextCounter(picker.PoolKey(scoredEndpoints))
+	counter := picker.RandFor(ctx).NextCounter(picker.PoolKey(scoredEndpoints))
 	for start := 0; start < len(scoredEndpoints) && start < p.maxNumOfEndpoints; {
 		end := start + 1
 		for end < len(scoredEndpoints) && scoredEndpoints[end].Score == scoredEndpoints[start].Score {

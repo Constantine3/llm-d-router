@@ -103,7 +103,7 @@ func (c *Screener) cacheDecision(matched map[string]int, found bool, shares map[
 	}
 	// A covered revision with no matching endpoint counts as zero blocks.
 	best, bestBlocks, runnerUpBlocks := "", -1, -1
-	for revision := range shares {
+	for revision := range shares { //blis:wallclock-ok top two by blocks; a tie at the top has lead 0 < MinLeadBlocks (>= 1)
 		switch blocks := matched[revision]; {
 		case blocks > bestBlocks:
 			best, bestBlocks, runnerUpBlocks = revision, blocks, bestBlocks
@@ -145,7 +145,7 @@ func newSelectionFractions() *selectionFractions {
 func (s *selectionFractions) record(revision string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for r, fraction := range s.fractions {
+	for r, fraction := range s.fractions { //blis:wallclock-ok each entry decays on its own: order cannot matter
 		fraction *= 1 - selectionFractionAlpha
 		if fraction < selectionFractionFloor {
 			delete(s.fractions, r)

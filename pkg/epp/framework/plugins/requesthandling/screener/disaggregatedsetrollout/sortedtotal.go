@@ -19,9 +19,9 @@ package disaggregatedsetrollout
 // sortedTotal adds the shares of the given revisions in the order given.
 //
 // A floating-point sum depends on the order of its terms in the last bit, and that bit can move a
-// draw that lies on a cumulative boundary. pickWeightedRevision sums in Go map order, as upstream
-// does, and calls sortedTotal only when hosted, so that two hosted runs with the same seed decide
-// alike. Not hosted, upstream's order is kept (RTR-2, iteration order).
+// draw that lies on a cumulative boundary. pickWeightedRevision and drawWithin sum in Go map
+// order, as upstream does, and call sortedTotal only when hosted, so that two hosted runs with the
+// same seed decide alike. Not hosted, upstream's order is kept (RTR-2, iteration order).
 func sortedTotal(shares map[string]float64, revisions []string) float64 {
 	total := 0.0
 	for _, revision := range revisions {

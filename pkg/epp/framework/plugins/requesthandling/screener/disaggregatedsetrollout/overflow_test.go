@@ -378,11 +378,11 @@ func TestOverflowSpreadsOverTheRemainingRevisionsByShare(t *testing.T) {
 func TestDrawWithinRescalesTheChosenSlice(t *testing.T) {
 	shares := map[string]float64{"a": 0.1, "b": 0.45, "c": 0.45}
 	for _, tc := range []struct{ draw, want float64 }{{0, 0}, {0.05, 0.5}, {0.0999, 0.999}} {
-		if got := drawWithin(shares, "a", tc.draw); math.Abs(got-tc.want) > 1e-6 {
+		if got := drawWithin(shares, "a", tc.draw, false); math.Abs(got-tc.want) > 1e-6 {
 			t.Fatalf("drawWithin(a, %v) = %v, want %v", tc.draw, got, tc.want)
 		}
 	}
-	if got := drawWithin(shares, "b", 0.1); got != 0 {
+	if got := drawWithin(shares, "b", 0.1, false); got != 0 {
 		t.Fatalf("the start of b's slice must map to 0, got %v", got)
 	}
 }

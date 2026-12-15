@@ -86,14 +86,17 @@ func (c *Screener) hasRoom(ctx context.Context, request *fwksched.InferenceReque
 // drawWithin rescales draw from revision's slice of the pickWeightedRevision
 // layout back to [0, 1), so the overflow pick spreads over the remaining
 // revisions by their shares instead of landing at the start of the layout.
-func drawWithin(shares map[string]float64, revision string, draw float64) float64 {
+func drawWithin(shares map[string]float64, revision string, draw float64, hosted bool) float64 {
 	revisions := make([]string, 0, len(shares))
 	total := 0.0
-	for r, share := range shares {
+	for r, share := range shares { //blis:wallclock-ok revisions are sorted below; hosted, sortedTotal replaces this sum
 		revisions = append(revisions, r)
 		total += share
 	}
 	sort.Strings(revisions)
+	if hosted {
+		total = sortedTotal(shares, revisions)
+	}
 	low := 0.0
 	for _, r := range revisions {
 		if r == revision {

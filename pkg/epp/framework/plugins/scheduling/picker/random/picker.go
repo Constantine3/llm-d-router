@@ -103,9 +103,6 @@ func (p *RandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.Sco
 			"num-of-candidates", len(scoredEndpoints), "scored-endpoints", fwksched.EndpointScores(scoredEndpoints))
 	}
 
-	// TODO(v1.1.0-hosting): shuffle with picker.RandFor(ctx) (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/scheduling/picker/random/picker.go:95-97); v1.1.0 added a per-plugin
-	// p.rng.
 	// Shuffle to ensure uniform random selection.
 	if p.rng != nil {
 		p.mu.Lock()
@@ -115,7 +112,9 @@ func (p *RandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.Sco
 		})
 		p.mu.Unlock()
 	} else {
-		picker.ShuffleScoredEndpoints(scoredEndpoints)
+		picker.RandFor(ctx).Shuffle(len(scoredEndpoints), func(i, j int) {
+			scoredEndpoints[i], scoredEndpoints[j] = scoredEndpoints[j], scoredEndpoints[i]
+		})
 	}
 
 	// if we have enough endpoints to return keep only the relevant subset
