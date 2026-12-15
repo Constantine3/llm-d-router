@@ -31,6 +31,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
@@ -69,12 +70,9 @@ var ErrProcessorBusy = errors.New("processor is busy")
 // To ensure correctness and high performance, the processor uses a single-goroutine, actor-based model. The main run
 // loop is the sole writer for all state-mutating operations. This makes complex transactions (like capacity checks)
 // inherently atomic without coarse-grained locks.
-// TODO(v1.1.0-hosting): Processor.hosted and Processor.cleanupDone fields, NewProcessor sets
-// hosted (v1.0.0-blis.7 pkg/epp/flowcontrol/controller/internal/processor.go:33,74,117,164).
-// Restore pkg/epp/flowcontrol/controller/internal/processor_hosted.go (waitForCleanup) from
-// v1.0.0-blis.7 with them; it is removed on this base because it needs cleanupDone.
 type Processor struct {
 	poolName             string
+	hosted               bool
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
@@ -121,6 +119,7 @@ type Processor struct {
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
 	shutdownOnce   sync.Once
+	cleanupDone    atomic.Bool // set as the cleanup sweep returns; see waitForCleanup
 
 	// dropCounts accumulates non-dispatched request outcomes between periodic summary flushes.
 	// Written by both the main Run goroutine (enqueue, shutdown) and the runCleanupSweep goroutine (sweep),
@@ -167,6 +166,7 @@ func NewProcessor(
 		cleanupSweepInterval: cleanupSweepInterval,
 		logger:               logger,
 		lifecycleCtx:         ctx,
+		hosted:               hosting.From(ctx).Hosted(),
 		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
 		reclamation:          reclamation,
 		drain:                newDrainEstimator(),
@@ -239,11 +239,9 @@ func (p *Processor) Run(ctx context.Context) {
 	p.logger.V(logutil.DEFAULT).Info("Processor run loop starting.")
 	defer p.logger.V(logutil.DEFAULT).Info("Processor run loop stopped.")
 
+	rt := hosting.From(ctx)
 	p.wg.Add(1)
-	// TODO(v1.1.0-hosting): rt.Go for the sweep, rt.Park before the select, p.waitForCleanup(rt) for
-	// both p.wg.Wait calls in Run (v1.0.0-blis.7
-	// pkg/epp/flowcontrol/controller/internal/processor.go:236-238,265-268,272,277).
-	go p.runCleanupSweep(ctx)
+	rt.Go(func() { p.runCleanupSweep(ctx) })
 
 	// Create a ticker for periodic dispatch attempts to avoid tight loops
 	dispatchTicker := p.clock.NewTicker(time.Millisecond)
@@ -270,15 +268,19 @@ func (p *Processor) Run(ctx context.Context) {
 	//  4. Priority Band Updates: Applies control-plane priority band topology changes.
 	//  5. Registry GC: Periodically garbage-collects idle flows and priority bands.
 	for {
+		rt.Park(func() bool {
+			return ctx.Err() != nil || len(p.enqueueChan) > 0 || len(dispatchTicker.C()) > 0 ||
+				len(priorityBandUpdateCh) > 0 || len(gcCh) > 0
+		})
 		select {
 		case <-ctx.Done():
 			p.shutdown()
-			p.wg.Wait()
+			p.waitForCleanup(rt)
 			return
 		case item, ok := <-p.enqueueChan:
 			if !ok { // Should not happen in practice, but is a clean shutdown signal.
 				p.shutdown()
-				p.wg.Wait()
+				p.waitForCleanup(rt)
 				return
 			}
 			// This is a safeguard against logic errors in the distributor.
@@ -772,10 +774,9 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 
 // runCleanupSweep starts a background goroutine that periodically scans all queues for externally finalized items
 // ("zombie" items) and removes them in batches.
-// TODO(v1.1.0-hosting): defer p.cleanupDone.Store(true) and rt.Park before the select
-// (v1.0.0-blis.7 pkg/epp/flowcontrol/controller/internal/processor.go:716,725,727).
 func (p *Processor) runCleanupSweep(ctx context.Context) {
 	defer p.wg.Done()
+	defer p.cleanupDone.Store(true)
 	logger := p.logger.WithName("runCleanupSweep")
 	defer utilruntime.HandleCrashWithLogger(logger)
 	logger.V(logutil.DEFAULT).Info("Cleanup sweep goroutine starting.")
@@ -784,7 +785,9 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 	ticker := p.clock.NewTicker(p.cleanupSweepInterval)
 	defer ticker.Stop()
 
+	rt := hosting.From(ctx)
 	for {
+		rt.Park(func() bool { return ctx.Err() != nil || len(ticker.C()) > 0 })
 		select {
 		case <-ctx.Done():
 			return
@@ -967,8 +970,6 @@ func (p *Processor) flushDropSummary() {
 
 // processAllQueuesConcurrently iterates over all queues in all priority bands and executes the given
 // `processFn` for each queue using a dynamically sized worker pool.
-// TODO(v1.1.0-hosting): when p.hosted, process the queues inline in iteration order (v1.0.0-blis.7
-// pkg/epp/flowcontrol/controller/internal/processor.go:948-955).
 func (p *Processor) processAllQueuesConcurrently(
 	ctxName string,
 	processFn func(mq contracts.ManagedQueue, logger logr.Logger),
@@ -1009,6 +1010,14 @@ func (p *Processor) processAllQueuesConcurrently(
 	}
 
 	if len(resolvedQueues) == 0 {
+		return
+	}
+
+	if p.hosted {
+		// A hosted runtime orders the work itself: process the queues in iteration order.
+		for _, task := range resolvedQueues {
+			processFn(task.mq, task.logger)
+		}
 		return
 	}
 
