@@ -159,6 +159,10 @@ func (r *Router) decide(f *flight, err error, done func(contract.Flight, contrac
 // explicit allow-list, keyed on the router's status code and its x-llm-d-request-dropped-reason:
 //
 //   - NoEndpoints, TTLExpired, Saturated, ContextCancelled: the drop reasons of the same names;
+//   - Saturated: also rejected-flow-limit, a flow control refusal by the flow's own
+//     maxRequestsPerFlow or maxBytesPerFlow (a queue at capacity, as rejected-saturated is);
+//   - Admission: rejected-over-quota and rejected-size-limit, the qos-contract admission check
+//     refusing a team's request (over its quota, or above its prompt or output size limits);
 //   - Admission: ResourceExhausted with no drop reason (the legacy admission controller shedding
 //     a sheddable request, or an admitter plugin), except the scheduler's untyped failure;
 //   - Unavailable: ServiceUnavailable with no drop reason.
@@ -176,8 +180,10 @@ func classify(err error) (contract.RejectKind, string) {
 			return contract.NoEndpoints, e.Msg
 		case errcommon.RequestDroppedReasonTTLExpired:
 			return contract.TTLExpired, e.Msg
-		case errcommon.RequestDroppedReasonSaturated:
+		case errcommon.RequestDroppedReasonSaturated, errcommon.RequestDroppedReasonFlowLimit:
 			return contract.Saturated, e.Msg
+		case errcommon.RequestDroppedReasonOverQuota, errcommon.RequestDroppedReasonSizeLimit:
+			return contract.Admission, e.Msg
 		case errcommon.RequestDroppedReasonContextCancelled:
 			return contract.ContextCancelled, e.Msg
 		}
