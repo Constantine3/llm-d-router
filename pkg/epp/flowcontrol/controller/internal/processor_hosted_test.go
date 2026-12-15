@@ -137,7 +137,7 @@ func (r *recordingRuntime) Park(func() bool) {
 }
 
 // newHostedProcessor is the harness's processor built on a context that carries rt.
-func newHostedProcessor(h *testHarness, ctx context.Context) *Processor {
+func newHostedProcessor(ctx context.Context, h *testHarness) *Processor {
 	return NewProcessor(ctx, "test-pool", h, nil, h.saturationDetector, h.endpointCandidates,
 		usagelimits.DefaultPolicy(), bandselection.DefaultPolicy(), h.clock, testNoEndpointTTL, testCleanupTick, 100,
 		h.logger, nil)
@@ -150,7 +150,7 @@ func TestRun_StartsTheSweepOnTheRuntimeAndParksBeforeEachSelect(t *testing.T) {
 	h := newTestHarness(t, testCleanupTick)
 	rt := &recordingRuntime{Runtime: hosting.Real}
 	ctx, cancel := context.WithCancel(hosting.Into(context.Background(), rt))
-	p := newHostedProcessor(h, ctx)
+	p := newHostedProcessor(ctx, h)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -172,13 +172,13 @@ func TestRun_StartsTheSweepOnTheRuntimeAndParksBeforeEachSelect(t *testing.T) {
 func TestProcessAllQueues_HostedRunsInlineInIterationOrder(t *testing.T) {
 	t.Parallel()
 	h := newTestHarness(t, testCleanupTick)
-	var want []string
+	want := make([]string, 0, maxCleanupWorkers+5)
 	for i := range maxCleanupWorkers + 5 {
 		key := flowcontrol.FlowKey{ID: fmt.Sprintf("flow-%02d", i), Priority: testFlow.Priority}
 		h.addQueue(key)
 		want = append(want, key.ID)
 	}
-	p := newHostedProcessor(h, hosting.Into(context.Background(), &recordingRuntime{Runtime: hosting.Real}))
+	p := newHostedProcessor(hosting.Into(context.Background(), &recordingRuntime{Runtime: hosting.Real}), h)
 	caller := gid()
 	var got []string
 	var mu sync.Mutex

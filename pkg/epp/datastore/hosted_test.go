@@ -36,8 +36,9 @@ type hostedRuntime struct{ hosting.Runtime }
 func (hostedRuntime) Hosted() bool { return true }
 
 func listedIDs(ds Datastore) []string {
-	var ids []string
-	for _, ep := range ds.PodList(func(fwkdl.Endpoint) bool { return true }) {
+	eps := ds.PodList(func(fwkdl.Endpoint) bool { return true })
+	ids := make([]string, 0, len(eps))
+	for _, ep := range eps {
 		ids = append(ids, ep.GetMetadata().ID.String())
 	}
 	return ids

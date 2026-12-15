@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"testing"
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
@@ -117,7 +118,7 @@ func revisionDraws(seed uint64, n int) ([]string, *streamRuntime) {
 	shares := map[string]float64{"v1": 0.5, "v2": 0.5}
 	out := make([]string, n)
 	for i := range out {
-		request := &fwksched.InferenceRequest{RequestID: fmt.Sprint(i), Headers: map[string]string{}}
+		request := &fwksched.InferenceRequest{RequestID: strconv.Itoa(i), Headers: map[string]string{}}
 		drawn, _, source := screener.chooseRevision(ctx, request, nil, shares)
 		if source != sourceRandom {
 			panic(fmt.Sprintf("draw %d came from %v, want the weighted random draw", i, source))

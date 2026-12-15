@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -319,7 +320,7 @@ func TestSortedFormats_FixedOrder(t *testing.T) {
 func TestFormatGroups_HostedFixedNotHostedMapOrder(t *testing.T) {
 	groups := map[kvblock.CacheFormat][]endpointWithPodID{}
 	for size := 1; size <= 8; size++ {
-		groups[kvblock.CacheFormat{BlockSize: size}] = []endpointWithPodID{{podID: fmt.Sprint(size)}}
+		groups[kvblock.CacheFormat{BlockSize: size}] = []endpointWithPodID{{podID: strconv.Itoa(size)}}
 	}
 	order := func(ctx context.Context) []kvblock.CacheFormat {
 		var got []kvblock.CacheFormat

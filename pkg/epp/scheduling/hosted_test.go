@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -64,9 +65,9 @@ func (p *orderPicker) Pick(_ context.Context, scored []*fwksched.ScoredEndpoint)
 	return &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{scored[0].Endpoint}}
 }
 
-// pickerOrders runs n requests over twelve equal-score endpoints through one profile and returns
+// pickerOrders runs pickerRequests requests over twelve equal-score endpoints through one profile and returns
 // the candidate orders its picker saw. A nil runtime runs as a process.
-func pickerOrders(t *testing.T, rt hosting.Runtime, n int) []string {
+func pickerOrders(t *testing.T, rt hosting.Runtime) []string {
 	t.Helper()
 	ctx := context.Background()
 	if rt != nil {
@@ -79,8 +80,8 @@ func pickerOrders(t *testing.T, rt hosting.Runtime, n int) []string {
 	for i := range eps {
 		eps[i] = fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod%02d", i)}}, nil, nil)
 	}
-	for i := 0; i < n; i++ {
-		res, err := profile.Run(ctx, &fwksched.InferenceRequest{TargetModel: "m", RequestID: fmt.Sprint(i)}, eps)
+	for i := range pickerRequests {
+		res, err := profile.Run(ctx, &fwksched.InferenceRequest{TargetModel: "m", RequestID: strconv.Itoa(i)}, eps)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -100,12 +101,14 @@ func pickerOrders(t *testing.T, rt hosting.Runtime, n int) []string {
 // the tie order of every picker. Under a hosted runtime the order is a shuffle of the ID order
 // drawn from the runtime's "scheduler-map-order" stream, so one seed reproduces it and another
 // changes it. Not hosted, the order stays Go map order and so varies between requests.
+// pickerRequests is the number of requests pickerOrders runs.
+const pickerRequests = 16
+
 func TestHostedPickerOrderIsTheRuntimes(t *testing.T) {
-	const n = 16
 	rtA := &streamRuntime{Runtime: hosting.Real, seed: 1, streams: map[string]*rand.Rand{}}
-	a := pickerOrders(t, rtA, n)
-	b := pickerOrders(t, &streamRuntime{Runtime: hosting.Real, seed: 1, streams: map[string]*rand.Rand{}}, n)
-	c := pickerOrders(t, &streamRuntime{Runtime: hosting.Real, seed: 2, streams: map[string]*rand.Rand{}}, n)
+	a := pickerOrders(t, rtA)
+	b := pickerOrders(t, &streamRuntime{Runtime: hosting.Real, seed: 1, streams: map[string]*rand.Rand{}})
+	c := pickerOrders(t, &streamRuntime{Runtime: hosting.Real, seed: 2, streams: map[string]*rand.Rand{}})
 	if len(rtA.streams) != 1 || rtA.streams["scheduler-map-order"] == nil {
 		t.Fatalf("drew from streams %v, want only \"scheduler-map-order\"", rtA.streams)
 	}
@@ -120,10 +123,10 @@ func TestHostedPickerOrderIsTheRuntimes(t *testing.T) {
 		t.Error("two seeds gave the picker the same 16 orders: the order does not come from the runtime")
 	}
 	distinct := map[string]bool{}
-	for _, o := range pickerOrders(t, nil, n) {
+	for _, o := range pickerOrders(t, nil) {
 		distinct[o] = true
 	}
 	if len(distinct) < 2 {
-		t.Errorf("not hosted, the picker saw one order in %d requests; want Go map order, which varies", n)
+		t.Errorf("not hosted, the picker saw one order in %d requests; want Go map order, which varies", pickerRequests)
 	}
 }

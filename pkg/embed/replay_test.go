@@ -570,11 +570,12 @@ func (o replayOutcome) key() string {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	k := o.candidates()
+	var k strings.Builder
+	k.WriteString(o.candidates())
 	for _, n := range names {
-		k += fmt.Sprintf(" %s=%v", n, o.picks[n])
+		fmt.Fprintf(&k, " %s=%v", n, o.picks[n])
 	}
-	return k
+	return k.String()
 }
 
 // legal reports why the outcome's picks break the pickers' rules, or "".
@@ -694,7 +695,7 @@ func replayOne(t *testing.T, c replayCase, s replayState, label string, seedBase
 		st.decisions++
 		cand := o.candidates()
 		if !d.reaches(cand) {
-			var seen []string
+			seen := make([]string, 0, len(d.seen))
 			for c := range d.seen {
 				seen = append(seen, c)
 			}

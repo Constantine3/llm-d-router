@@ -51,7 +51,7 @@ func TestHostedDefaultProfileIsInNameOrder(t *testing.T) {
 		}
 		cfg := &configapiv1.EndpointPickerConfig{}
 		require.NoError(t, ensureSchedulingLayer(cfg, handle, plugins))
-		var got []string
+		got := make([]string, 0, len(cfg.SchedulingProfiles[0].Plugins))
 		for _, ref := range cfg.SchedulingProfiles[0].Plugins {
 			got = append(got, ref.PluginRef)
 		}

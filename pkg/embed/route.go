@@ -33,7 +33,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
-	fwkrc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -283,14 +283,14 @@ func (f *flight) Terminate(cause contract.Termination) {
 	f.end()
 }
 
-func terminationCause(c contract.Termination) fwkrc.TerminationCause {
+func terminationCause(c contract.Termination) fwkrh.TerminationCause {
 	switch c {
 	case contract.ClientDisconnect:
-		return fwkrc.TerminationCauseClientDisconnect
+		return fwkrh.TerminationCauseClientDisconnect
 	case contract.Evicted:
-		return fwkrc.TerminationCauseEvicted
+		return fwkrh.TerminationCauseEvicted
 	default:
-		return fwkrc.TerminationCauseError
+		return fwkrh.TerminationCauseError
 	}
 }
 

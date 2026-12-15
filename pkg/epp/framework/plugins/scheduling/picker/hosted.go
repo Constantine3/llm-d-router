@@ -24,11 +24,19 @@ import (
 
 type pickerRandKey struct{}
 
+// Rand is the picker random source that RandFor returns: the methods of PickerRand's type that
+// the pickers call.
+type Rand interface {
+	Float64() float64
+	Shuffle(n int, swap func(i, j int))
+	NextCounter(poolKey uint64) int
+}
+
 // RandFor returns the picker random source of the runtime on ctx: PickerRand for a process, or a
 // per-runtime source for a hosted runtime. The hosted source draws from the runtime's "picker"
 // stream and holds its own per-pool round-robin counters, so two hosted routers in one process
 // never share a draw or a counter.
-func RandFor(ctx context.Context) *lockedRand {
+func RandFor(ctx context.Context) Rand {
 	rt := hosting.From(ctx)
 	if !rt.Hosted() {
 		return PickerRand //blis:wallclock-ok process runtime: upstream's shared source
