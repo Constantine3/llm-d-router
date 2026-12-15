@@ -116,7 +116,6 @@ var audited = map[string]bool{
 	"edf-ordering-policy":                      true,
 	"slo-deadline-ordering-policy":             true,
 	"static-usage-limit-policy":                true,
-	"static-usage-limit-policy-type":           true, // the policy's TypedName type
 	"strict-band-selection-policy":             true,
 	"priority-holdback-policy":                 true,
 	"soft-reflective-ceiling-policy":           true,
