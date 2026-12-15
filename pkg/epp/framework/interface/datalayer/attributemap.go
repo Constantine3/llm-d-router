@@ -265,7 +265,7 @@ func (a *overlayAttributes) Keys() []fwkplugin.DataKey {
 	defer st.mu.RUnlock()
 
 	keys := make([]fwkplugin.DataKey, 0, len(st.overlay)+len(baseKeys))
-	for k := range st.overlay {
+	for k := range st.overlay { //blis:wallclock-ok as Attributes.Keys; callers use the keys as a set
 		keys = append(keys, k)
 	}
 	for _, k := range baseKeys {
@@ -294,7 +294,7 @@ func (a *overlayAttributes) Clone() AttributeMap {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 
-	for k, v := range st.overlay {
+	for k, v := range st.overlay { //blis:wallclock-ok distinct keys into a fresh map
 		clone.Put(k, v)
 	}
 	return clone

@@ -39,6 +39,7 @@ import (
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -209,7 +210,7 @@ func (ds *datastore) Clear() {
 	// Upserts store without ds.mu and can add an endpoint during this loop, so each entry is
 	// deleted and released together. An entry the loop does not visit stays for the next
 	// PoolSet resync.
-	ds.pods.Range(func(k, _ any) bool {
+	ds.pods.Range(func(k, _ any) bool { //blis:wallclock-ok only the InferencePool reconciler clears; embed sets the pool once
 		if v, ok := ds.pods.LoadAndDelete(k); ok {
 			ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
 		}
@@ -368,13 +369,16 @@ func (ds *datastore) podsSnapshotCurrent() []fwkdl.Endpoint {
 	}
 
 	snapshot := []fwkdl.Endpoint{}
-	ds.pods.Range(func(_, v any) bool {
+	ds.pods.Range(func(_, v any) bool { //blis:wallclock-ok sorted below under a hosted runtime
 		snapshot = append(snapshot, v.(fwkdl.Endpoint))
 		return true
 	})
-	// TODO(v1.1.0-hosting): a hosted runtime lists endpoints in ID order, sorting the result of the
-	// sync.Map walk (v1.0.0-blis.7 pkg/epp/datastore/datastore.go:40,297-302); v1.1.0 caches the list
-	// as a versioned snapshot, so sort before it is cached.
+	if hosting.From(ds.parentCtx).Hosted() {
+		// sync.Map order varies between runs; a hosted runtime lists endpoints in ID order.
+		slices.SortFunc(snapshot, func(a, b fwkdl.Endpoint) int {
+			return strings.Compare(a.GetMetadata().ID.String(), b.GetMetadata().ID.String())
+		})
+	}
 	ds.podsSnapshot = snapshot
 	ds.snapshotVersion = version
 	return snapshot

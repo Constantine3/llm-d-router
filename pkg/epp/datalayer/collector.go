@@ -25,6 +25,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -105,6 +106,10 @@ func (c *Collector) Start(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint,
 	for _, d := range dispatchers {
 		metrics.InitDataLayerPollMetrics(d.TypedName().Type)
 	}
+	if s, ok := ticker.(hostedSchedule); ok { // the host runs the polls (collector_hosted.go)
+		c.startHosted(ctx, s, ep, newPoll(ctx, ep, dispatchers))
+		return nil
+	}
 	go c.run(ctx, ticker, ep, dispatchers)
 	return nil
 }
@@ -125,6 +130,22 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		close(c.done)
 		ticker.Stop()
 	}()
+	poll := newPoll(ctx, ep, dispatchers)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.Channel():
+			if !poll(ctx) {
+				return
+			}
+		}
+	}
+}
+
+// newPoll returns one poll of every due dispatcher for ep. The poll keeps each source's
+// PollStatus across calls, and reports false when ctx ended during it.
+func newPoll(ctx context.Context, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) func(context.Context) bool {
 	logger := log.FromContext(ctx).WithValues("endpoint", ep.GetMetadata().GetIPAddress())
 
 	statuses := make([]pollStatusRecorder, len(dispatchers))
@@ -132,51 +153,47 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		statuses[i].key = fwkdl.PollStatusDataKey(disp.TypedName().Name)
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.Channel():
-			for i, disp := range dispatchers {
-				if ctx.Err() != nil {
-					return
-				}
-				// Only polls that run are recorded, so a source with a longer
-				// interval does not report a success on the ticks it skips.
-				if interval, ok := disp.(*intervalDispatcher); ok {
-					if !interval.due() {
-						continue
-					}
-					// due has advanced the countdown for this tick, and the
-					// wrapper's Dispatch would advance it again.
-					disp = interval.PollingDispatcher
-				}
-				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
-				deadline, _ := dispCtx.Deadline()
-				// TODO(v1.1.0-hosting): route the poll loop through the runtime: v1.0.0-blis.7 called collectOnce
-				// here (pkg/epp/datalayer/collector.go:126); v1.1.0 added intervalDispatcher, poll timing
-				// (time.Now) and PollStatus recording, so collectOnce and startHosted must follow this loop.
-				start := time.Now()
-				err := disp.Dispatch(dispCtx, ep)
-				end := time.Now()
-				cancel()
-				// Classified against the same instant the duration uses, so a
-				// deadline that passes after Dispatch returned is not charged
-				// to this poll.
-				timedOut := !end.Before(deadline)
-				// A poll cut short by Stop says nothing about the endpoint.
-				if ctx.Err() != nil {
-					return
-				}
-				tn := disp.TypedName()
-				metrics.RecordDataLayerPoll(tn.Type, pollOutcome(err, timedOut), end.Sub(start))
-				if err != nil {
-					metrics.RecordDataLayerPollError(tn.Type)
-					logger.V(logging.DEBUG).Info("dispatch failed", "source", tn, "err", err)
-				}
-				statuses[i].record(ep, err, end)
+	return func(ctx context.Context) bool {
+		// The poll's timeout and timing are on the runtime clock, so a hosted poll records
+		// simulated durations, deadlines and FailingSince.
+		rt := hosting.From(ctx)
+		for i, disp := range dispatchers {
+			if ctx.Err() != nil {
+				return false
 			}
+			// Only polls that run are recorded, so a source with a longer
+			// interval does not report a success on the ticks it skips.
+			if interval, ok := disp.(*intervalDispatcher); ok {
+				if !interval.due() {
+					continue
+				}
+				// due has advanced the countdown for this tick, and the
+				// wrapper's Dispatch would advance it again.
+				disp = interval.PollingDispatcher
+			}
+			dispCtx, cancel := rt.WithTimeout(ctx, defaultCollectionTimeout)
+			deadline, _ := dispCtx.Deadline()
+			start := rt.Now()
+			err := disp.Dispatch(dispCtx, ep)
+			end := rt.Now()
+			cancel()
+			// Classified against the same instant the duration uses, so a
+			// deadline that passes after Dispatch returned is not charged
+			// to this poll.
+			timedOut := !end.Before(deadline)
+			// A poll cut short by Stop says nothing about the endpoint.
+			if ctx.Err() != nil {
+				return false
+			}
+			tn := disp.TypedName()
+			metrics.RecordDataLayerPoll(tn.Type, pollOutcome(err, timedOut), end.Sub(start))
+			if err != nil {
+				metrics.RecordDataLayerPollError(tn.Type)
+				logger.V(logging.DEBUG).Info("dispatch failed", "source", tn, "err", err)
+			}
+			statuses[i].record(ep, err, end)
 		}
+		return true
 	}
 }
 

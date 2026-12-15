@@ -84,7 +84,7 @@ func (c *familyCache) parse(kept []byte, runs []familyRun) (PrometheusMetricMap,
 	if err != nil {
 		return parseMetrics(bytes.NewReader(kept))
 	}
-	for name, family := range cached {
+	for name, family := range cached { //blis:wallclock-ok any collision gives a full parse; else distinct keys
 		if _, ok := families[name]; ok {
 			return parseMetrics(bytes.NewReader(kept))
 		}

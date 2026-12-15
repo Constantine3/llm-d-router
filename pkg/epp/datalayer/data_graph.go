@@ -183,7 +183,7 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		// repeat this one.
 		if created == 0 {
 			unresolved := make([]string, 0, len(missingKeys))
-			for key, consumerName := range missingKeys {
+			for key, consumerName := range missingKeys { //blis:wallclock-ok an error message, sorted below
 				unresolved = append(unresolved, fmt.Sprintf("%v (required by %v, default producer %q)",
 					key, consumerName, defaultProducerRegistry[key]))
 			}
@@ -214,11 +214,11 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		if !ok {
 			continue
 		}
-		for key := range producer.Produces() {
+		for key := range producer.Produces() { //blis:wallclock-ok startup warnings only
 			if consumedByOther(handle, p, key) {
 				continue
 			}
-			for defaultKey, d := range defaulted {
+			for defaultKey, d := range defaulted { //blis:wallclock-ok startup warnings only
 				if key.WithNonEmptyProducerName(d.producer).String() == defaultKey {
 					logger.Info("Warning: configured producer's data key has no consumer, a consumer of the same data type reads an auto-created default producer",
 						"producer", p.TypedName().String(), "dataKey", key.String(),

@@ -106,7 +106,7 @@ func (s *ScalarSamples) String() string {
 	if s == nil {
 		return "<nil>"
 	}
-	now := time.Now()
+	now := time.Now() //blis:wallclock-ok String renders sample ages for logs
 	var b strings.Builder
 	b.WriteByte('{')
 	write := func(name string, sample ScalarSample) {
