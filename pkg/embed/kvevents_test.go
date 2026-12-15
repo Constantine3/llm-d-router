@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,5 +162,25 @@ func TestKVEventsReachAnIPv6EndpointsDecision(t *testing.T) {
 	}
 	if d.Endpoint != cached {
 		t.Errorf("routed to %q, want %q", d.Endpoint, cached)
+	}
+}
+
+// TestNonLoopbackZMQEndpointIsRefusedAsTheRouterRefusesIt: kvevents.NewPool refuses a
+// kvEventsConfig.zmqEndpoint that binds a non-loopback address unless allowUntrustedPublishers
+// is set. The hosted producer builds no pool, so the hosted router applies the same check: the
+// configuration loads where the deployment's does, and fails where it fails.
+func TestNonLoopbackZMQEndpointIsRefusedAsTheRouterRefusesIt(t *testing.T) {
+	const allow = "      allowUntrustedPublishers: true\n"
+	if !strings.Contains(kvConfig, allow) {
+		t.Fatal("kvConfig no longer sets allowUntrustedPublishers")
+	}
+	untrusted := strings.Replace(kvConfig, allow, "", 1)
+	if _, err := build(t, poolConfig(untrusted)); err == nil || !strings.Contains(err.Error(), "binds a non-loopback address") {
+		t.Errorf("zmqEndpoint tcp://0.0.0.0:5557 without allowUntrustedPublishers: want the router's refusal, got %v", err)
+	}
+	for _, ok := range []string{kvConfig, strings.Replace(untrusted, "tcp://0.0.0.0:5557", "tcp://127.0.0.1:5557", 1)} {
+		if _, err := build(t, poolConfig(ok)); err != nil {
+			t.Errorf("want the configuration accepted: %v", err)
+		}
 	}
 }

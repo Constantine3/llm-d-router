@@ -339,6 +339,19 @@ type Pool struct {
 	loggedUnknownTags sync.Map
 }
 
+// checkConfig refuses a configuration NewPool cannot run.
+func checkConfig(cfg *Config) error {
+	if cfg.Concurrency <= 0 {
+		return fmt.Errorf("kvEventsConfig.concurrency must be positive, got %d", cfg.Concurrency)
+	}
+	if cfg.ZMQEndpoint != "" && !cfg.AllowUntrustedPublishers && !isLocalZMQEndpoint(cfg.ZMQEndpoint) {
+		return fmt.Errorf("kvEventsConfig.zmqEndpoint %q binds a non-loopback address, so any network peer can publish "+
+			"KV events under any pod's identity; drop zmqEndpoint and have each engine bind its own PUB socket, "+
+			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
+	}
+	return nil
+}
+
 // NewPool creates a Pool with a sharded worker setup.
 // Subscribers are managed by SubscriberManager which is controlled by the pod
 // reconciler.
@@ -352,13 +365,8 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	if cfg == nil {
 		cfg = DefaultConfig()
 	}
-	if cfg.Concurrency <= 0 {
-		return nil, fmt.Errorf("kvEventsConfig.concurrency must be positive, got %d", cfg.Concurrency)
-	}
-	if cfg.ZMQEndpoint != "" && !cfg.AllowUntrustedPublishers && !isLocalZMQEndpoint(cfg.ZMQEndpoint) {
-		return nil, fmt.Errorf("kvEventsConfig.zmqEndpoint %q binds a non-loopback address, so any network peer can publish "+
-			"KV events under any pod's identity; drop zmqEndpoint and have each engine bind its own PUB socket, "+
-			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
+	if err := checkConfig(cfg); err != nil { // blis: the hosted producer runs the same checks (CheckConfig)
+		return nil, err
 	}
 
 	maxConcurrentReplays := defaultMaxConcurrentReplays

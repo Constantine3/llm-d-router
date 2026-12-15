@@ -26,3 +26,13 @@ import (
 func EngineKey(modelName string, hash uint64) kvblock.BlockHash {
 	return namespacedEngineKey(xxhash.Sum64String(modelName), hash)
 }
+
+// CheckConfig refuses a configuration NewPool refuses. A router hosted by a simulator builds no
+// pool (it indexes the events its host delivers, NewIndexConsumer), so it runs the same checks to
+// refuse what the deployment's router refuses.
+func CheckConfig(cfg *Config) error {
+	if cfg == nil {
+		cfg = DefaultConfig()
+	}
+	return checkConfig(cfg)
+}
