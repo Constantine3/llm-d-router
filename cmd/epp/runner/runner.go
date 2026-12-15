@@ -49,6 +49,7 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/internal/runnable"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/profiling"
@@ -1273,9 +1274,7 @@ func (r *Runner) initAdmissionControl(
 			nil
 	}
 	setupLog.Info("Initializing Flow Control layer")
-	// TODO(v1.1.0-hosting): pass fcregistry.WithRuntime(hosting.From(ctx)) to NewFlowRegistry
-	// (v1.0.0-blis.7 cmd/epp/runner/runner.go:52,1102).
-	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, setupLog)
+	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, setupLog, fcregistry.WithRuntime(hosting.From(ctx)))
 
 	deps := fccontroller.Deps{
 		Registry:            registry,
@@ -1400,6 +1399,41 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	return nil
 }
 
+// assembleDirector builds the request path of runWithFileDiscovery, which pkg/embed (Embed) also
+// runs, so both use one implementation.
+func (r *Runner) assembleDirector(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
+	poolName, crossReplicaScope string, objectivePriorities map[int]struct{}) (
+	*requestcontrol.Director, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor, error) {
+	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
+		return nil, nil, nil, fmt.Errorf("plugin stability validation failed: %w", err)
+	}
+
+	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+
+	if r.schedulerConfig == nil {
+		return nil, nil, nil, errSchedulerConfigMissing
+	}
+	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
+
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
+
+	// Per-request priority comes from --objectives-file; a request whose
+	// objective is not loaded gets Director.defaultPriority.
+	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
+		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
+	// Static bands from config apply at registry construction; --objectives-file
+	// bands are provisioned here, before the server starts serving.
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, crossReplicaScope)
+	provisionObjectiveBands(bandControlPlane, objectivePriorities)
+	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
+	if requestEvictor != nil {
+		director.SetRequestEvictor(requestEvictor)
+	}
+	return director, bandControlPlane, requestEvictor, nil
+}
+
 // runWithFileDiscovery handles the execution path when a discovery plugin is configured.
 // It builds the EPP server stack without a Kubernetes cluster or controller manager.
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
@@ -1461,37 +1495,12 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 	}
 
-	// TODO(v1.1.0-hosting): build the director through assembleDirector so pkg/embed runs this code,
-	// not a copy in assemble_director.go (v1.0.0-blis.7 cmd/epp/runner/runner.go:1240-1243).
-	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
-		return fmt.Errorf("plugin stability validation failed: %w", err)
-	}
-
-	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
-		return fmt.Errorf("failed to configure datalayer: %w", err)
-	}
-
-	if r.schedulerConfig == nil {
-		return errSchedulerConfigMissing
-	}
-	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
-
-	// Per-request priority comes from --objectives-file; a request whose
-	// objective is not loaded gets Director.defaultPriority.
-	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
-		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	gknn := common.GKNN{
 		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
 	}
-	// Static bands from config apply at registry construction; --objectives-file
-	// bands are provisioned here, before the server starts serving.
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
-	provisionObjectiveBands(bandControlPlane, objectivePriorities)
-	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
-	if requestEvictor != nil {
-		director.SetRequestEvictor(requestEvictor)
+	director, _, requestEvictor, err := r.assembleDirector(r.servingCtx, opts, eppConfig, ds, poolName, gknn.NamespacedName.String(), objectivePriorities)
+	if err != nil {
+		return err
 	}
 
 	// nil control plane: file-discovery mode has no InferenceObjective reconciler to drive one.

@@ -107,7 +107,7 @@ flowControl:
   enableEviction: true
 `
 
-// kvConfig is llm-d's deploy/config/sim-epp-kvcache-config.yaml with its model and a render URL
+// kvConfig is llm-d's test/e2e/artifacts/config/sim-epp-kvcache-config.yaml with its model and a render URL
 // the suite's engines answer.
 const kvConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -123,6 +123,7 @@ plugins:
       blockSizeTokens: 16
     kvEventsConfig:
       zmqEndpoint: tcp://0.0.0.0:5557
+      allowUntrustedPublishers: true
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false

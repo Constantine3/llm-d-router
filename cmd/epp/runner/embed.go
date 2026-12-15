@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
@@ -92,7 +94,10 @@ func Embed(ctx context.Context, eo EmbedOptions) (*Embedded, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse configuration: %w", err)
 	}
-	director, controlPlane, requestEvictor, err := r.assembleDirector(ctx, opts, eppConfig, ds)
+	// Embed has no --objectives-file, so no objective bands are provisioned; per-request priority
+	// falls back to Director.defaultPriority.
+	scope := types.NamespacedName{Name: eo.Pool.Name, Namespace: eo.Pool.Namespace}.String()
+	director, controlPlane, requestEvictor, err := r.assembleDirector(ctx, opts, eppConfig, ds, eo.Pool.Name, scope, nil)
 	if err != nil {
 		return nil, err
 	}

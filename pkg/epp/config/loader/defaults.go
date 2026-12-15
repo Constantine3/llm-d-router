@@ -182,8 +182,8 @@ func ensureSchedulingLayerWithRegistration(
 	if len(cfg.SchedulingProfiles) == 0 {
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
 		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
-		for name, p := range allPlugins {
-			switch p.(type) {
+		for _, name := range pluginNames(handle, allPlugins) { // sorted when hosted: the order sums the scores
+			switch allPlugins[name].(type) {
 			case fwksched.Filter, fwksched.Scorer, fwksched.Picker:
 				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: name})
 			}

@@ -140,7 +140,7 @@ func TestSessionAffinityTypesAreHostedWhenTheHostAllowsThem(t *testing.T) {
 }
 
 // TestUnsupportedPluginReachedThroughFlowControlIsRefused: a plugin the configuration reaches only
-// through a flow-control reference (llm-d's deploy/config/sim-program-aware-config.yaml) is
+// through a flow-control reference (llm-d's test/e2e/artifacts/config/sim-program-aware-config.yaml) is
 // refused at startup, never run unconverted.
 func TestUnsupportedPluginReachedThroughFlowControlIsRefused(t *testing.T) {
 	config := "plugins:\n- type: program-aware-fairness\n- type: queue-scorer\n- type: max-score-picker\n- type: single-profile-handler\n" +
@@ -191,6 +191,12 @@ func TestNewRefusals(t *testing.T) {
 		{"endpoint discovery", withConfig(pd), refusedPrefix + `plugin "token-producer" probes model limits (vllm.endpointDiscovery.discoverModelLimits)`},
 		{"redis index", withConfig(precise("redisConfig:\n          address: x")), refusedPrefix + `plugin "precise-prefix-cache-producer" keeps its index in Redis, an external service`},
 		{"cost-aware index", withConfig(precise("costAwareMemoryConfig:\n          size: 1GiB")), refusedPrefix + `plugin "precise-prefix-cache-producer" uses the cost-aware index`},
+		{"kv events concurrency 0", withConfig("plugins:\n- type: precise-prefix-cache-producer\n  parameters:\n    kvEventsConfig:\n      concurrency: 0\n"),
+			refusedPrefix + `plugin "precise-prefix-cache-producer" sets kvEventsConfig.concurrency 0; the router refuses a value that is not positive`},
+		{"flow control cross replica", withConfig("flowControl:\n  crossReplica:\n    syncerPluginRef: s\n"),
+			refusedPrefix + "flowControl.crossReplica is set; BLIS runs one router replica (LIF-6)"},
+		{"data layer cross replica", withConfig("dataLayer:\n  crossReplica:\n    syncerPluginRef: s\n"),
+			refusedPrefix + "dataLayer.crossReplica is set; BLIS runs one router replica (LIF-6)"},
 		{"affinity filter on the latency predictor", withConfig("plugins:\n- type: prefix-cache-affinity-filter\n  parameters:\n    ttftSource: latencyPredictor\n"),
 			refusedPrefix + `plugin "prefix-cache-affinity-filter" reads TTFT from the latency predictor (ttftSource latencyPredictor), an external service`},
 		{"peer topology", withConfig("plugins:\n- type: topology-extractor\n- type: topology-affinity-filter\n  parameters:\n    peerTopologyHeader: x\n"),
