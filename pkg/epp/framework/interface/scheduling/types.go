@@ -22,17 +22,14 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
 const nilString = "<nil>"
-
-type TokenizedRequest = fwkrh.TokenizedRequest
-
-type MultiModalFeature = fwkrh.MultiModalFeature
 
 // RequestObjectives represents the scheduling objectives parsed from the InferenceObjectiveSpec, to be used in scheduling decisions.
 type RequestObjectives struct {
@@ -46,8 +43,12 @@ type InferenceRequest struct {
 	// TargetModel is the final target model after traffic split.
 	TargetModel string
 	// Data contains the request-body fields that we parse out as user input.
-	Body *fwkrh.InferenceRequestBody
-	// Headers is a map of the request headers.
+	Body *fwkrequest.InferenceRequestBody
+	// Headers is a map of the request headers. Edits made before the request is
+	// forwarded apply to it, except to EPP-owned headers: a header set in the
+	// map is forwarded with its value, and a client header deleted from the map
+	// is removed. Envoy never removes a pseudo-header or host, so deleting one
+	// forwards the client's value.
 	Headers map[string]string
 	// Request Objective
 	Objectives RequestObjectives
@@ -55,6 +56,8 @@ type InferenceRequest struct {
 	FairnessID string
 	// RequestSizeBytes is the size of the raw request body in bytes when available.
 	RequestSizeBytes int
+	// ReceivedTimestamp is when the EPP received the request.
+	ReceivedTimestamp time.Time
 	// SchedulingResult captures the scheduling decisions made during the cycle.
 	SchedulingResult *SchedulingResult
 
@@ -79,6 +82,9 @@ func (r *InferenceRequest) String() string {
 }
 
 type Endpoint interface {
+	// GetMetadata and GetMetrics return snapshots that may be shared with the
+	// datastore and with concurrent requests. Callers must treat them as
+	// read-only and Clone before modifying.
 	GetMetadata() *fwkdl.EndpointMetadata
 	GetMetrics() *fwkdl.Metrics
 	String() string
@@ -108,21 +114,55 @@ func (ep *endpoint) Clone() fwkdl.AttributeMap {
 	return ep.AttributeMap.Clone()
 }
 
+// Peek returns an uncloned attribute view when the embedded map supports it.
+// Callers must not mutate the result. Falls back to Get otherwise.
+func (ep *endpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if p, ok := ep.AttributeMap.(peeker); ok {
+		return p.Peek(key)
+	}
+	return ep.Get(key)
+}
+
 type endpoint struct {
 	*fwkdl.EndpointMetadata
 	*fwkdl.Metrics
 	fwkdl.AttributeMap
 }
 
+// NewEndpoint builds a scheduling endpoint that copies its inputs, so later
+// mutations of meta, metrics, or attr do not affect the endpoint.
 func NewEndpoint(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
-	if attr == nil {
-		attr = fwkdl.NewAttributes()
+	var cloned fwkdl.AttributeMap
+	if attr != nil {
+		cloned = attr.Clone()
+	} else {
+		cloned = fwkdl.NewAttributes()
 	}
 
 	return &endpoint{
 		EndpointMetadata: meta.Clone(),
 		Metrics:          metrics.Clone(),
-		AttributeMap:     attr.Clone(),
+		AttributeMap:     cloned,
+	}
+}
+
+// NewEndpointFromSnapshot builds a scheduling endpoint that shares meta and
+// metrics with the caller. The caller must pass immutable snapshots and must
+// not mutate them after the call. The datastore replaces both wholesale, so
+// request-path callers use this to avoid a per-request copy.
+//
+// Attributes are wrapped in a copy-on-write overlay backed by attr, so reads
+// fall through without cloning the map and per-request Put writes stay local
+// to this scheduling endpoint. attr must be goroutine-safe when shared with
+// concurrent writers such as datalayer extractors.
+func NewEndpointFromSnapshot(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
+	return &endpoint{
+		EndpointMetadata: meta,
+		Metrics:          metrics,
+		AttributeMap:     fwkdl.NewOverlayAttributes(attr),
 	}
 }
 
@@ -164,6 +204,19 @@ type ScoredEndpoint struct {
 	Score float64
 }
 
+// EndpointScores implements logr.Marshaler to render scored endpoints as a map
+// of namespaced name to score. The map is built only when the log line is
+// actually written.
+type EndpointScores []*ScoredEndpoint
+
+func (s EndpointScores) MarshalLog() interface{} {
+	scores := make(map[string]float64, len(s))
+	for _, ep := range s {
+		scores[ep.GetMetadata().GetNamespacedName().String()] = ep.Score
+	}
+	return scores
+}
+
 // ProfileRunResult captures the profile run result.
 type ProfileRunResult struct {
 	TargetEndpoints []Endpoint
@@ -174,10 +227,18 @@ type ProfileRunResult struct {
 	ScoredCandidates []ScoredEndpoint
 }
 
+// DefaultPrefillProfile is the prefill profile name a profile handler runs when
+// it does not name one.
+const DefaultPrefillProfile = "prefill"
+
 // SchedulingResult captures the result of the scheduling cycle.
 type SchedulingResult struct {
 	ProfileResults     map[string]*ProfileRunResult
 	PrimaryProfileName string
+	// PrefillProfileName names the profile that picked the prefill stage, when
+	// the profile handler ran one. The prefill profile name is configurable, so
+	// consumers read it here instead of looking up a fixed name.
+	PrefillProfileName string
 }
 
 // PrimaryEndpoint returns the first endpoint the primary profile picked, as
@@ -188,6 +249,16 @@ func (r *SchedulingResult) PrimaryEndpoint() Endpoint {
 		return nil
 	}
 	return r.ProfileResults[r.PrimaryProfileName].FirstEndpoint()
+}
+
+// PrefillProfile returns the profile result that picked the prefill stage, or
+// nil when the result is nil, has no prefill profile name, or that profile
+// picked none.
+func (r *SchedulingResult) PrefillProfile() *ProfileRunResult {
+	if r == nil || r.PrefillProfileName == "" {
+		return nil
+	}
+	return r.ProfileResults[r.PrefillProfileName]
 }
 
 // FirstEndpoint returns the first endpoint the profile picked, as stored, or

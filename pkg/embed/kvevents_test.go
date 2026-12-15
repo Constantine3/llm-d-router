@@ -18,7 +18,9 @@ package embed
 
 import (
 	"context"
+	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,5 +111,76 @@ func TestKVIndexFollowsEveryTier(t *testing.T) {
 	}
 	if _, err := plain.(contract.KVIndexInspector).KVBlocks(ep, ""); err == nil {
 		t.Error("KVBlocks without a precise-prefix-cache-producer: want an error")
+	}
+}
+
+// TestKVEventsReachAnIPv6EndpointsDecision: the index stores an endpoint's blocks under
+// srckvevents.PodIdentifier ("address:port", the address unbracketed), the key the producer's
+// lookups use, so blocks ingested for an IPv6 endpoint's Endpoint.Address ("[ip]:port") win
+// that endpoint the prefix score.
+func TestKVEventsReachAnIPv6EndpointsDecision(t *testing.T) {
+	rt := embedtest.NewRuntime(1)
+	rt.Engines = func(r *http.Request) (*http.Response, error) {
+		return embedtest.Respond(r, http.StatusOK, "text/plain", "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=\"test-model\"} 0\n"), nil
+	}
+	r, err := New(context.Background(), rt, contract.Config{Flags: defaultFlags, Config: []byte(kvConfig)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Stop)
+	eps := []contract.Endpoint{{Name: "a", IP: "fd00::1", Port: 8000}, {Name: "b", IP: "fd00::2", Port: 8000}}
+	for _, ep := range eps {
+		ep.Labels = map[string]string{"llm-d.ai/inference-serving": "true"}
+		if err := r.SetEndpoint(ep, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &refPool{t: t, rt: rt, r: r, model: "test-model"}
+	p.settle()
+	prompt := longPrompt(6, 256)
+	tokens := make([]uint32, len(prompt))
+	for i, tok := range prompt {
+		tokens[i] = uint32(tok)
+	}
+	hashes := make([]uint64, len(prompt)/16)
+	for i := range hashes {
+		hashes[i] = uint64(9000 + i)
+	}
+	cached := eps[1].Address()
+	if err := r.IngestKVEvents(context.Background(), cached, "test-model", contract.KVBatch{Timestamp: embedtest.Epoch,
+		Events: []contract.KVEvent{contract.BlockStored{Hashes: hashes, Tokens: tokens, BlockSize: 16}}}); err != nil {
+		t.Fatal(err)
+	}
+	p.settle()
+	if got, err := r.(contract.KVIndexInspector).KVBlocks(cached, ""); err != nil || len(got) != len(hashes) {
+		t.Fatalf("KVBlocks(%s) = %d blocks, %v; want %d", cached, len(got), err, len(hashes))
+	}
+	d, _ := p.route(prompt, false)
+	other := eps[0].Address()
+	if d.Scores[cached] <= d.Scores[other] {
+		t.Errorf("scores %v: want %s, which holds the prompt's blocks, above %s", d.Scores, cached, other)
+	}
+	if d.Endpoint != cached {
+		t.Errorf("routed to %q, want %q", d.Endpoint, cached)
+	}
+}
+
+// TestNonLoopbackZMQEndpointIsRefusedAsTheRouterRefusesIt: kvevents.NewPool refuses a
+// kvEventsConfig.zmqEndpoint that binds a non-loopback address unless allowUntrustedPublishers
+// is set. The hosted producer builds no pool, so the hosted router applies the same check: the
+// configuration loads where the deployment's does, and fails where it fails.
+func TestNonLoopbackZMQEndpointIsRefusedAsTheRouterRefusesIt(t *testing.T) {
+	const allow = "      allowUntrustedPublishers: true\n"
+	if !strings.Contains(kvConfig, allow) {
+		t.Fatal("kvConfig no longer sets allowUntrustedPublishers")
+	}
+	untrusted := strings.Replace(kvConfig, allow, "", 1)
+	if _, err := build(t, poolConfig(untrusted)); err == nil || !strings.Contains(err.Error(), "binds a non-loopback address") {
+		t.Errorf("zmqEndpoint tcp://0.0.0.0:5557 without allowUntrustedPublishers: want the router's refusal, got %v", err)
+	}
+	for _, ok := range []string{kvConfig, strings.Replace(untrusted, "tcp://0.0.0.0:5557", "tcp://127.0.0.1:5557", 1)} {
+		if _, err := build(t, poolConfig(ok)); err != nil {
+			t.Errorf("want the configuration accepted: %v", err)
+		}
 	}
 }

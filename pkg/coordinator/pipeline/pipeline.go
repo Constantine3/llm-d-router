@@ -47,9 +47,9 @@ var ErrBadRequest = errors.New("bad request")
 // UpstreamError carries the HTTP status a step received from an upstream
 // service (render, gateway). The server forwards a 4xx status to the client
 // (the request was the root cause) and treats 5xx as a 502 gateway fault.
-// Body holds the upstream response for programmatic inspection only; it is
-// kept out of Error() (which may be logged) and off the client response, since
-// it can carry prompt or user data.
+// Body holds the upstream response and stays out of Error() (which may be
+// logged), since it can carry prompt or user data. For a 4xx the client gets
+// only the message of a JSON error envelope in Body.
 type UpstreamError struct {
 	Step       string
 	StatusCode int
@@ -57,6 +57,9 @@ type UpstreamError struct {
 }
 
 func (e *UpstreamError) Error() string {
+	if e.StatusCode == 0 {
+		return e.Step + ": upstream transport error"
+	}
 	return fmt.Sprintf("%s: upstream returned HTTP %d", e.Step, e.StatusCode)
 }
 
@@ -100,10 +103,29 @@ func (e *ResponseWrittenError) Error() string {
 
 func (e *ResponseWrittenError) Unwrap() error { return e.Cause }
 
+// StepRerunError asks the pipeline to run a step again. A step returns it when
+// an upstream call failed with a retryable error before any byte reached the
+// client, and only while RequestContext.CanRerunStep reports true. From names
+// the earliest step to run again: the step that produced the input that Step
+// could not use. The pipeline restarts at the nearest earlier step with that
+// name, or at Step itself when it has no such step.
+type StepRerunError struct {
+	Step  string
+	From  string
+	Cause error
+}
+
+func (e *StepRerunError) Error() string {
+	return fmt.Sprintf("%s: re-run requested: %v", e.Step, e.Cause)
+}
+
+func (e *StepRerunError) Unwrap() error { return e.Cause }
+
 // Pipeline orchestrates the sequential execution of steps.
 type Pipeline struct {
 	steps                  []Step
 	forwardResponseHeaders map[string]struct{}
+	maxStepReruns          int
 }
 
 // New creates a pipeline from an ordered list of steps.
@@ -115,6 +137,13 @@ func New(steps []Step) *Pipeline {
 // to discover steps that serve auxiliary HTTP routes.
 func (p *Pipeline) Steps() []Step {
 	return p.steps
+}
+
+// SetMaxStepReruns sets how many times one request may honor a
+// StepRerunError. Zero, the default, disables re-runs. Call it before the
+// pipeline serves requests.
+func (p *Pipeline) SetMaxStepReruns(n int) {
+	p.maxStepReruns = n
 }
 
 // stepTiming holds one step's per-request timing for the summary log line
@@ -144,7 +173,9 @@ func NewWithForwardResponseHeaders(steps []Step, headers []string) (*Pipeline, e
 	return &Pipeline{steps: steps, forwardResponseHeaders: forwardResponseHeaders}, nil
 }
 
-// Execute runs all steps in order. Any error aborts immediately.
+// Execute runs all steps in order. Any error aborts immediately, except a
+// StepRerunError while the request has a re-run left: the pipeline then runs
+// the named steps again.
 func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	logger := log.FromContext(ctx)
 
@@ -167,6 +198,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	}
 
 	reqCtx.forwardResponseHeaders = p.forwardResponseHeaders
+	reqCtx.stepRerunsLeft = p.maxStepReruns
 	if reqCtx.RevisionDecisionID == "" {
 		reqCtx.RevisionDecisionID = uuid.NewString()
 	}
@@ -174,6 +206,8 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	timings := make([]stepTiming, len(p.steps))
 	started := map[string]bool{}
 	executed := map[string]bool{}
+	cancelledIn := ""
+	doneBy := ""
 	defer func() {
 		stats := make([]any, 0, (len(timings)+1)*2)
 		if reqCtx.ParseDuration > 0 {
@@ -191,20 +225,22 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 		// to path totals. This defer is registered after the one that ends
 		// the span, so it runs first and the attribute lands while the span
 		// is still open.
-		if path, ok := classifyExecutionPath(started); ok {
+		if path, ok := classifyExecutionPath(started, executed, doneBy, cancelledIn); ok {
 			coordmetrics.IncExecutionPath(reqCtx.Model, path)
 			span.SetAttributes(semconv.LLMDCoordinatorPipelineExecutionPath(path))
 		}
-		// Render populates TokenIDs on every success path (including a valid
-		// empty prompt array in the completions branch), so gate on the step
-		// having run rather than on len > 0.
-		if executed["render"] {
+		// Render populates TokenIDs on every JSON success path (including a
+		// valid empty prompt array in the completions branch), so gate on the
+		// step having run rather than on len > 0. gRPC Generate skips render
+		// and leaves TokenIDs unset.
+		if executed["render"] && !reqCtx.IsGRPC() {
 			coordmetrics.RecordRequestInputTokens(reqCtx.Model, len(reqCtx.TokenIDs))
 		}
 		coordmetrics.RecordEncodeSubrequests(reqCtx.Route, reqCtx.EncodeFanout)
 	}()
 
-	for idx, step := range p.steps {
+	for idx := 0; idx < len(p.steps); idx++ {
+		step := p.steps[idx]
 		if err := ctx.Err(); err != nil {
 			cancelled := fmt.Errorf("pipeline cancelled: %w", err)
 			span.SetStatus(codes.Error, cancelled.Error())
@@ -217,10 +253,31 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			if errors.Is(err, ErrPipelineDone) {
 				// Clean early exit (e.g. conditional-decode cache hit); not an error.
 				executed[name] = true
+				doneBy = name
 				return nil
 			}
-			coordmetrics.IncStepErrorTotal(name, coordmetrics.ClassifyErrorCode(err, ClassifyOpts))
+			var rerun *StepRerunError
+			// A client that left gets no re-run: the error takes the usual path.
+			if errors.As(err, &rerun) && reqCtx.stepRerunsLeft > 0 && ctx.Err() == nil {
+				reqCtx.stepRerunsLeft--
+				restart := p.rerunStart(idx, rerun.From)
+				failedStep := rerun.Step
+				if failedStep == "" {
+					failedStep = name
+				}
+				coordmetrics.IncStepRerunTotal(failedStep)
+				logger.V(logutil.DEFAULT).Info("re-running steps after a retryable upstream failure",
+					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft)
+				// The loop increment moves idx to restart.
+				idx = restart - 1
+				continue
+			}
 			failed := fmt.Errorf("step %q failed: %w", name, err)
+			if IsClientCancellation(ctx, err) {
+				cancelledIn = name
+				return failed
+			}
+			coordmetrics.IncStepErrorTotal(name, coordmetrics.ClassifyErrorCode(err, ClassifyOpts))
 			// UpstreamError.Error omits the response body, so the status
 			// message carries no prompt or user data.
 			span.SetStatus(codes.Error, failed.Error())
@@ -230,6 +287,18 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 		logger.V(logutil.TRACE).Info("step complete", "step", name)
 	}
 	return nil
+}
+
+// rerunStart returns the index at which a re-run that the step at idx
+// requested starts: the nearest earlier step named from, or idx when the
+// pipeline has no such step.
+func (p *Pipeline) rerunStart(idx int, from string) int {
+	for i := idx - 1; i >= 0; i-- {
+		if p.steps[i].Name() == from {
+			return i
+		}
+	}
+	return idx
 }
 
 // runStep executes one step with per-iteration observability. The defer
@@ -255,7 +324,7 @@ func (p *Pipeline) runStep(
 	start := time.Now()
 	defer func() {
 		d := time.Since(start)
-		coordmetrics.RecordStepDuration(name, d)
+		coordmetrics.RecordStepDuration(ctx, name, d)
 		coordmetrics.DecStepRunning(name)
 		reqCtx.StepDuration += d
 		timings[idx] = stepTiming{name: name, duration: d}
@@ -271,11 +340,20 @@ func (p *Pipeline) runStep(
 	}()
 
 	err := step.Execute(ctx, reqCtx)
-	// ErrPipelineDone is the cache-hit early exit and must not show as failed.
-	if err != nil && !errors.Is(err, ErrPipelineDone) {
+	// ErrPipelineDone is the cache-hit early exit and a client cancellation is
+	// not the step's failure; neither shows as failed.
+	if err != nil && !errors.Is(err, ErrPipelineDone) && !IsClientCancellation(ctx, err) {
 		span.SetStatus(codes.Error, err.Error())
 	}
 	return err
+}
+
+// IsClientCancellation reports whether err derives from the request context
+// ending. It relies on steps wrapping the context error with %w, which the
+// outbound HTTP calls and the decode proxy's Cancelled outcome do.
+func IsClientCancellation(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	return ctxErr != nil && errors.Is(err, ctxErr)
 }
 
 // classifyExecutionPath maps the set of steps that ran (success or failure)
@@ -285,15 +363,21 @@ func (p *Pipeline) runStep(
 // cannot import the steps package without introducing a dependency cycle.
 // They match each step file's own StepName constant by contract; keep the
 // two in sync.
-func classifyExecutionPath(executed map[string]bool) (string, bool) {
-	decodeIsh := executed["decode"] || executed["conditional-decode"]
-	if !decodeIsh {
+func classifyExecutionPath(started, executed map[string]bool, doneBy, cancelledIn string) (string, bool) {
+	// A conditional-decode probe is the decode phase unless it deferred to
+	// prefill (412) or the client abandoned it before the worker answered; in
+	// those cases the decode phase is the decode step, so the path is unknown
+	// until that step starts.
+	probeDeferred := executed["conditional-decode"] && doneBy != "conditional-decode"
+	probeAbandoned := cancelledIn == "conditional-decode"
+	probeIsDecode := started["conditional-decode"] && !probeDeferred && !probeAbandoned
+	if !started["decode"] && !probeIsDecode {
 		return "", false
 	}
 	switch {
-	case executed["encode"] && executed["prefill"]:
+	case started["encode"] && started["prefill"]:
 		return metricsutil.DisaggPathEncodePrefillDecode, true
-	case executed["prefill"]:
+	case started["prefill"]:
 		return metricsutil.DisaggPathPrefillDecode, true
 	default:
 		return metricsutil.DisaggPathDecodeOnly, true

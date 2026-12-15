@@ -20,7 +20,7 @@ package concurrency
 import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/constants"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 )
 
 // InFlightLoadDataKey carries the per-endpoint in-flight load snapshot used by
@@ -47,6 +47,17 @@ type InFlightLoad struct {
 	// Requests is the in-flight request count this endpoint has committed to,
 	// maintained with the same lifecycle as Tokens.
 	Requests int64
+
+	// PendingRequests is the number of in-flight requests whose tokens are still
+	// counted in Tokens: until the first chunk, or until end of stream when
+	// estimated output tokens are added.
+	PendingRequests int64
+
+	// CompletionsPerSecond is the rate at which requests sent to this endpoint
+	// finished there, averaged over the producer's completion window.
+	// Provisional: it may move to its own attribute, so new consumers should
+	// not depend on it.
+	CompletionsPerSecond float64
 }
 
 // Clone returns an independent copy of the InFlightLoad. The value-copy

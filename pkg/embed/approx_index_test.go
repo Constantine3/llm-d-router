@@ -24,22 +24,24 @@ import (
 	contract "github.com/llm-d/llm-d-router/blisembed"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 )
 
-// The approximate prefix index's facts are the plugin's own: its defaults (autoTune on, 31250
-// entries, 64-token blocks), an explicit capacity and block size, the 64-token floor, and the
-// deprecated blockSize spelling.
+// The approximate prefix index's facts are the plugin's own: its defaults (autoTune on over every
+// capacity tier, 31250 entries, 64-token blocks), an explicit capacity and block size, the 64-token
+// floor, the deprecated blockSize spelling, and capacityTiers naming one tier.
 func TestApproxIndexFactsApplyThePluginsDefaults(t *testing.T) {
 	for name, tc := range map[string]struct {
 		params map[string]any
 		want   contract.ApproxPrefixIndex
 	}{
-		"defaults": {nil, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
+		"defaults": {nil, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
 		"explicit": {map[string]any{"autoTune": false, "lruCapacityPerServer": float64(1000), "blockSizeTokens": float64(128)},
 			contract.ApproxPrefixIndex{Name: "p", EntriesPerEndpoint: 1000, BlockTokens: 128, MinBlockTokens: 64}},
-		"floored":    {map[string]any{"blockSizeTokens": float64(16)}, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
-		"deprecated": {map[string]any{"blockSize": float64(256)}, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 256, MinBlockTokens: 64}},
+		"floored":    {map[string]any{"blockSizeTokens": float64(16)}, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
+		"deprecated": {map[string]any{"blockSize": float64(256)}, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 256, MinBlockTokens: 64}},
+		"hbm only":   {map[string]any{"capacityTiers": []any{"hbm"}}, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, FollowsHBM: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
+		"cpu only":   {map[string]any{"capacityTiers": []any{"cpu"}}, contract.ApproxPrefixIndex{Name: "p", FollowsEndpoint: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
 	} {
 		if got := approxIndexFacts("p", tc.params); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", name, got, tc.want)

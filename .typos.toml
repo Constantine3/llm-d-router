@@ -12,7 +12,7 @@ thw = "thw"
 extend-exclude = [
     "*.png",
     "*.jpg",
-    "deploy/",
+    "test/e2e/artifacts/",
     "go.mod",
     "go.sum",
     "build/",
@@ -22,6 +22,8 @@ extend-exclude = [
     # The fork's embedded copy of those CRDs, byte for byte
     "pkg/embed/crds/",
     # Generated protobuf files
+    "pkg/common/grpc/sglang/gen/",
+    "pkg/common/grpc/vllm/gen/",
     "pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen/",
 ]
 

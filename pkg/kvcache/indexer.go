@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -54,7 +55,9 @@ type Indexer struct {
 	tokenProcessor kvblock.TokenProcessor // turns tokens to kv block keys
 	kvBlockIndex   kvblock.Index          // looks up pods for block keys
 	keyWalker      kvblock.KeyWalker      // kvBlockIndex's walk capability; nil without one
-	tierWeights    map[string]float64     // device tier -> weight for the prefix matcher
+	tierScoring    tierScoring            // device tier weights for the prefix matcher
+	cacheFormats   *kvblock.CacheFormatCatalog
+	speculative    *SpeculativeIndex // hints the matcher scores as speculative entries; nil without any
 	// recordHits enables the contiguous-chain hit metrics, under the same
 	// option that instruments the index.
 	recordHits bool
@@ -96,19 +99,54 @@ func newIndexer(tokenProcessor kvblock.TokenProcessor, kvBlockIndex kvblock.Inde
 		tokenProcessor: tokenProcessor,
 		kvBlockIndex:   kvBlockIndex,
 		keyWalker:      keyWalker,
-		tierWeights:    tierWeightsFromBackends(backends),
+		tierScoring:    tierScoringFromBackends(backends),
 		recordHits:     recordHits,
 	}
 }
 
 // Run starts the indexer. Blocks until ctx is cancelled.
 func (k *Indexer) Run(ctx context.Context) {
+	hosting.From(ctx).Park(func() bool { return ctx.Err() != nil })
 	<-ctx.Done()
 }
 
 // KVBlockIndex returns the kvblock.Index used by the Indexer.
 func (k *Indexer) KVBlockIndex() kvblock.Index {
 	return k.kvBlockIndex
+}
+
+// SetCacheFormats connects event metadata before request processing starts.
+func (k *Indexer) SetCacheFormats(formats *kvblock.CacheFormatCatalog) {
+	k.cacheFormats = formats
+}
+
+// SetSpeculativeIndex connects the hints MatchBlockKeys scores next to the
+// index, before request processing starts.
+func (k *Indexer) SetSpeculativeIndex(speculative *SpeculativeIndex) {
+	k.speculative = speculative
+}
+
+// CacheFormat returns the learned pod format, or the canonical plain format.
+func (k *Indexer) CacheFormat(podID string) kvblock.CacheFormat {
+	if format, ok := k.cacheFormats.Get(podID); ok && format.Bigram {
+		return format
+	}
+	return kvblock.CacheFormat{BlockSize: k.tokenProcessor.BlockSize()}
+}
+
+// ComputeBlockKeysForFormat hashes a prompt using the pod's cache format.
+func (k *Indexer) ComputeBlockKeysForFormat(ctx context.Context, tokens []uint32, modelName string,
+	extraFeatures []*kvblock.BlockExtraFeatures, format kvblock.CacheFormat,
+) ([]kvblock.BlockHash, error) {
+	if !format.Bigram {
+		return k.ComputeBlockKeysFromTokens(ctx, tokens, modelName, extraFeatures)
+	}
+	keys, err := k.tokenProcessor.TokensToBigramKVBlockKeys(
+		kvblock.EmptyBlockHash, tokens, format.BlockSize, modelName, extraFeatures)
+	if err != nil {
+		return nil, fmt.Errorf("blockKey conversion failed: %w", err)
+	}
+	return keys, nil
 }
 
 // ComputeBlockKeysFromTokens computes the KV-block keys for a pre-tokenized

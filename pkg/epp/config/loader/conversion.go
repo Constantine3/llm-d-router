@@ -183,12 +183,14 @@ func convertPriorityBandPtr(in *configapiv1alpha1.PriorityBandConfig) *configapi
 
 func convertPriorityBand(in configapiv1alpha1.PriorityBandConfig) configapiv1.PriorityBandConfig {
 	return configapiv1.PriorityBandConfig{
-		Priority:          in.Priority,
-		MaxBytes:          copyQuantity(in.MaxBytes),
-		MaxRequests:       copyQuantity(in.MaxRequests),
-		DefaultRequestTTL: copyDuration(in.DefaultRequestTTL),
-		FairnessPolicyRef: in.FairnessPolicyRef,
-		OrderingPolicyRef: in.OrderingPolicyRef,
+		Priority:           in.Priority,
+		MaxBytes:           copyQuantity(in.MaxBytes),
+		MaxRequests:        copyQuantity(in.MaxRequests),
+		MaxBytesPerFlow:    copyQuantity(in.MaxBytesPerFlow),
+		MaxRequestsPerFlow: copyQuantity(in.MaxRequestsPerFlow),
+		DefaultRequestTTL:  copyDuration(in.DefaultRequestTTL),
+		FairnessPolicyRef:  in.FairnessPolicyRef,
+		OrderingPolicyRef:  in.OrderingPolicyRef,
 	}
 }
 
@@ -197,7 +199,13 @@ func convertRequestHandler(in *configapiv1alpha1.RequestHandlerConfig) *configap
 		return nil
 	}
 
-	out := &configapiv1.RequestHandlerConfig{PropagatePriority: in.PropagatePriority}
+	out := &configapiv1.RequestHandlerConfig{
+		PropagatePriority:            in.PropagatePriority,
+		ComposeFairnessIDs:           in.ComposeFairnessIDs,
+		RequestStreamUsage:           in.RequestStreamUsage,
+		ForwardInputControlHeaders:   in.ForwardInputControlHeaders,
+		BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicy(in.BodyFieldsSanitizationPolicy),
+	}
 	if in.Parsers != nil {
 		out.Parsers = make([]configapiv1.ParserConfig, len(in.Parsers))
 		for i, parser := range in.Parsers {

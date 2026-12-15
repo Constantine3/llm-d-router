@@ -29,7 +29,7 @@ import (
 	"github.com/llm-d/llm-d-router/blisembed/embedtest"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionid/constants"
+	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionid/constants"
 	filtersessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	scoresessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 )
@@ -140,7 +140,7 @@ func TestSessionAffinityTypesAreHostedWhenTheHostAllowsThem(t *testing.T) {
 }
 
 // TestUnsupportedPluginReachedThroughFlowControlIsRefused: a plugin the configuration reaches only
-// through a flow-control reference (llm-d's deploy/config/sim-program-aware-config.yaml) is
+// through a flow-control reference (llm-d's test/e2e/artifacts/config/sim-program-aware-config.yaml) is
 // refused at startup, never run unconverted.
 func TestUnsupportedPluginReachedThroughFlowControlIsRefused(t *testing.T) {
 	config := "plugins:\n- type: program-aware-fairness\n- type: queue-scorer\n- type: max-score-picker\n- type: single-profile-handler\n" +
@@ -191,6 +191,26 @@ func TestNewRefusals(t *testing.T) {
 		{"endpoint discovery", withConfig(pd), refusedPrefix + `plugin "token-producer" probes model limits (vllm.endpointDiscovery.discoverModelLimits)`},
 		{"redis index", withConfig(precise("redisConfig:\n          address: x")), refusedPrefix + `plugin "precise-prefix-cache-producer" keeps its index in Redis, an external service`},
 		{"cost-aware index", withConfig(precise("costAwareMemoryConfig:\n          size: 1GiB")), refusedPrefix + `plugin "precise-prefix-cache-producer" uses the cost-aware index`},
+		{"endpoint discovery, capitalized keys", withConfig("plugins:\n- type: token-producer\n  parameters:\n    modelName: m\n    VLLM:\n      EndpointDiscovery:\n        DiscoverModelLimits: true\n"),
+			refusedPrefix + `plugin "token-producer" probes model limits (vllm.endpointDiscovery.discoverModelLimits)`},
+		{"redis index, capitalized keys", withConfig("plugins:\n- type: precise-prefix-cache-producer\n  parameters:\n    IndexerConfig:\n      KVBlockIndexConfig:\n        RedisConfig:\n          address: 127.0.0.1:1\n"),
+			refusedPrefix + `plugin "precise-prefix-cache-producer" keeps its index in Redis, an external service`},
+		{"redis index, empty block", withConfig(precise("redisConfig: {}")), refusedPrefix + `plugin "precise-prefix-cache-producer" keeps its index in Redis, an external service`},
+		{"cost-aware index, empty block", withConfig(precise("CostAwareMemoryConfig: {}")), refusedPrefix + `plugin "precise-prefix-cache-producer" uses the cost-aware index`},
+		{"kv events concurrency 0, capitalized keys", withConfig("plugins:\n- type: precise-prefix-cache-producer\n  parameters:\n    KVEventsConfig:\n      Concurrency: 0\n"),
+			refusedPrefix + `plugin "precise-prefix-cache-producer" sets kvEventsConfig.concurrency 0; the router refuses a value that is not positive`},
+		{"affinity filter on the latency predictor, capitalized key", withConfig("plugins:\n- type: prefix-cache-affinity-filter\n  parameters:\n    TTFTSource: latencyPredictor\n"),
+			refusedPrefix + `plugin "prefix-cache-affinity-filter" reads TTFT from the latency predictor (ttftSource latencyPredictor), an external service`},
+		{"kv events unregistered engine type", withConfig("plugins:\n- type: token-producer\n  parameters:\n    modelName: m\n    vllm:\n      url: http://render.embedtest.local:8000\n" +
+			"- type: precise-prefix-cache-producer\n  parameters:\n    kvEventsConfig:\n      engineType: trtllm\n"),
+			"llm-d router: failed to parse configuration: failed to load the configuration - plugin instantiation failed: failed to create plugin 'precise-prefix-cache-producer' " +
+				`(type: precise-prefix-cache-producer): failed to create precise-prefix-cache-producer plugin: failed to create KV-events engine adapter: unsupported engine type: "trtllm"`},
+		{"kv events concurrency 0", withConfig("plugins:\n- type: precise-prefix-cache-producer\n  parameters:\n    kvEventsConfig:\n      concurrency: 0\n"),
+			refusedPrefix + `plugin "precise-prefix-cache-producer" sets kvEventsConfig.concurrency 0; the router refuses a value that is not positive`},
+		{"flow control cross replica", withConfig("flowControl:\n  crossReplica:\n    syncerPluginRef: s\n"),
+			refusedPrefix + "flowControl.crossReplica is set; BLIS runs one router replica (LIF-6)"},
+		{"data layer cross replica", withConfig("dataLayer:\n  crossReplica:\n    syncerPluginRef: s\n"),
+			refusedPrefix + "dataLayer.crossReplica is set; BLIS runs one router replica (LIF-6)"},
 		{"affinity filter on the latency predictor", withConfig("plugins:\n- type: prefix-cache-affinity-filter\n  parameters:\n    ttftSource: latencyPredictor\n"),
 			refusedPrefix + `plugin "prefix-cache-affinity-filter" reads TTFT from the latency predictor (ttftSource latencyPredictor), an external service`},
 		{"peer topology", withConfig("plugins:\n- type: topology-extractor\n- type: topology-affinity-filter\n  parameters:\n    peerTopologyHeader: x\n"),
@@ -236,11 +256,11 @@ func TestRequirements(t *testing.T) {
 	}{
 		{"defaults", nil, "", contract.Requirements{Extractors: []contract.MetricsExtractor{
 			{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}},
-			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}}}},
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}}}},
 		{"inert flags", []string{"--tracing=true", "--ha-enable-leader-election"}, "", contract.Requirements{
 			InertFlags:          []string{"--ha-enable-leader-election", "--tracing"},
 			Extractors:          []contract.MetricsExtractor{{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}},
-			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}}}},
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}}}},
 		{"approximate indexes, in configuration order", nil, `plugins:
 - type: approx-prefix-cache-producer
   name: b
@@ -257,8 +277,8 @@ func TestRequirements(t *testing.T) {
 			Extractors: []contract.MetricsExtractor{{Name: "core-metrics-extractor", Implicit: true, EngineLabelKey: "llm-d.ai/engine-type", DefaultEngine: "vllm"}},
 			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{
 				{Name: "b", EntriesPerEndpoint: 1000, BlockTokens: 128, MinBlockTokens: 64},
-				{Name: "a", FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 256, MinBlockTokens: 64},
-				{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64},
+				{Name: "a", FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 256, MinBlockTokens: 64},
+				{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64},
 			},
 		}},
 		{"extractor, source, index, topology, disagg", nil, `plugins:
@@ -295,7 +315,7 @@ func TestRequirements(t *testing.T) {
 			MetricsSources: []contract.MetricsSource{{Name: "metrics-data-source", Path: "/stats"}, {Name: "m2", Path: "/metrics"}},
 			PrefixIndexes:  []contract.PrefixIndex{{Name: "precise-prefix-cache-producer", BlockSize: 32, EngineType: "sglang"}},
 			// The handler names no decider, so it requires the default producer's match info.
-			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
+			ApproxPrefixIndexes: []contract.ApproxPrefixIndex{{Name: "approx-prefix-cache-producer", Implicit: true, FollowsEndpoint: true, FollowsHBM: true, FollowsOffload: true, EntriesPerEndpoint: 31250, BlockTokens: 64, MinBlockTokens: 64}},
 			Topology: contract.Topology{Requested: true, Extractors: []contract.TopologyExtractor{{Name: "topology-extractor",
 				Hostname: "kubernetes.io/hostname", Rack: "topology.kubernetes.io/rack", Zone: "example.com/zone", Region: "topology.kubernetes.io/region"}}},
 			Disaggregates: true,
@@ -395,7 +415,7 @@ func TestPrefixCacheAffinityFilterIsHosted(t *testing.T) {
 
 // TestAuditedAndRefusedTypesExist: every type the fork's audited list or refusal list names is a
 // plugin type llm-d registers, or the type a plugin built from a registered factory reports in
-// its TypedName (static-usage-limit-policy reports static-usage-limit-policy-type). A name that is
+// its TypedName (v1.0.0's static-usage-limit-policy reported static-usage-limit-policy-type). A name that is
 // neither, such as one an llm-d release renamed, would leave the renamed type refused as not
 // audited while the list still claims the audit. inference-sim's
 // TestSupportedTypesAreHostedByTheFork reads the same list through New (RTR-4).

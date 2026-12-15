@@ -19,7 +19,9 @@ package kvblock
 import "fmt"
 
 // PodEngineKeys returns the engine keys idx holds for podIdentifier: each engine key whose mapped
-// request keys all carry a confirmed (non-speculative) entry for the pod, on any device tier.
+// request keys all carry a confirmed (non-speculative) entry for the pod, on any device tier. An
+// engine key that ends inside a canonical block is judged by the request keys it maps to, without
+// the mark (trimInteriorMark, as GetRequestKeys reads it).
 // Speculative entries have no engine keys and never appear. It is an inspection aid for a host
 // that embeds the router (see pkg/common/hosting); it reads without refreshing LRU recency, so it
 // does not change what the index later evicts. Only the in-memory index, optionally wrapped in the
@@ -37,6 +39,7 @@ func PodTierEngineKeys(idx Index, podIdentifier, deviceTier string) (map[uint64]
 	out := map[uint64]bool{}
 	for _, engineKey := range m.engineToRequestKeys.Keys() {
 		requestKeys, found := m.engineToRequestKeys.Peek(engineKey)
+		requestKeys = trimInteriorMark(requestKeys)
 		if !found || len(requestKeys) == 0 {
 			continue
 		}
@@ -45,6 +48,17 @@ func PodTierEngineKeys(idx Index, podIdentifier, deviceTier string) (map[uint64]
 		}
 	}
 	return out, nil
+}
+
+// HoldsEngineKey reports whether idx maps engineKey, without refreshing LRU recency. Only the
+// in-memory index, optionally wrapped in the traced and instrumented decorators, can answer; any
+// other index returns an error.
+func HoldsEngineKey(idx Index, engineKey BlockHash) (bool, error) {
+	m, ok := unwrapInMemory(idx)
+	if !ok {
+		return false, fmt.Errorf("kvblock: index %T cannot enumerate engine keys", idx)
+	}
+	return m.engineToRequestKeys.Contains(engineKey), nil
 }
 
 // podHoldsAll reports whether every request key carries a confirmed entry for podIdentifier.

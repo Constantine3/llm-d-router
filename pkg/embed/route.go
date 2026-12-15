@@ -32,7 +32,8 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
-	fwkrc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -159,6 +160,10 @@ func (r *Router) decide(f *flight, err error, done func(contract.Flight, contrac
 // explicit allow-list, keyed on the router's status code and its x-llm-d-request-dropped-reason:
 //
 //   - NoEndpoints, TTLExpired, Saturated, ContextCancelled: the drop reasons of the same names;
+//   - Saturated: also rejected-flow-limit, a flow control refusal by the flow's own
+//     maxRequestsPerFlow or maxBytesPerFlow (a queue at capacity, as rejected-saturated is);
+//   - Admission: rejected-over-quota and rejected-size-limit, the qos-contract admission check
+//     refusing a team's request (over its quota, or above its prompt or output size limits);
 //   - Admission: ResourceExhausted with no drop reason (the legacy admission controller shedding
 //     a sheddable request, or an admitter plugin), except the scheduler's untyped failure;
 //   - Unavailable: ServiceUnavailable with no drop reason.
@@ -177,7 +182,17 @@ func classify(err error) (contract.RejectKind, string) {
 		case errcommon.RequestDroppedReasonTTLExpired:
 			return contract.TTLExpired, e.Msg
 		case errcommon.RequestDroppedReasonSaturated:
+			// An admission shed (the legacy controller, an admitter plugin) sends this reason too
+			// since v1.1.0 (#3517); flow control's full queue is the one that carries
+			// ErrQueueAtCapacity (requestcontrol/admission.go).
+			if strings.Contains(e.Msg, fctypes.ErrQueueAtCapacity.Error()) {
+				return contract.Saturated, e.Msg
+			}
+			return contract.Admission, e.Msg
+		case errcommon.RequestDroppedReasonFlowLimit:
 			return contract.Saturated, e.Msg
+		case errcommon.RequestDroppedReasonOverQuota, errcommon.RequestDroppedReasonSizeLimit:
+			return contract.Admission, e.Msg
 		case errcommon.RequestDroppedReasonContextCancelled:
 			return contract.ContextCancelled, e.Msg
 		}
@@ -268,14 +283,14 @@ func (f *flight) Terminate(cause contract.Termination) {
 	f.end()
 }
 
-func terminationCause(c contract.Termination) fwkrc.TerminationCause {
+func terminationCause(c contract.Termination) fwkrh.TerminationCause {
 	switch c {
 	case contract.ClientDisconnect:
-		return fwkrc.TerminationCauseClientDisconnect
+		return fwkrh.TerminationCauseClientDisconnect
 	case contract.Evicted:
-		return fwkrc.TerminationCauseEvicted
+		return fwkrh.TerminationCauseEvicted
 	default:
-		return fwkrc.TerminationCauseError
+		return fwkrh.TerminationCauseError
 	}
 }
 

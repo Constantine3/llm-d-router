@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -77,7 +78,7 @@ func TestConditionalDecodeStep_CacheHit(t *testing.T) {
 		RequestID:      "req-1",
 		OriginalPath:   testChatCompletionsPath,
 		Body:           map[string]any{"model": testModelName, "stream": false, "messages": []any{}},
-		TokenIDs:       []int{1, 2345, 6789},
+		TokenIDs:       []uint32{1, 2345, 6789},
 		ResponseWriter: recorder,
 	}
 
@@ -135,7 +136,7 @@ func TestConditionalDecodeStep_GenerateFormat_PassesBodyThrough(t *testing.T) {
 		RequestID:      "req-1",
 		OriginalPath:   reqcommon.PathVLLMGenerate,
 		Body:           map[string]any{"model": testModelName, "token_ids": []int{1, 2345}},
-		TokenIDs:       []int{1, 2345},
+		TokenIDs:       []uint32{1, 2345},
 		ResponseWriter: httptest.NewRecorder(),
 	}
 
@@ -178,7 +179,7 @@ func TestConditionalDecodeStep_ResponsesFormat_PassesBodyThrough(t *testing.T) {
 		RequestID:      "req-responses",
 		OriginalPath:   reqcommon.PathResponses,
 		Body:           map[string]any{"model": testModelName, "input": "hello"},
-		TokenIDs:       []int{1, 2345, 6789},
+		TokenIDs:       []uint32{1, 2345, 6789},
 		ResponseWriter: httptest.NewRecorder(),
 	}
 
@@ -221,7 +222,7 @@ func TestConditionalDecodeStep_MessagesFormat_PassesBodyThrough(t *testing.T) {
 			"max_tokens": 10,
 			"messages":   []any{map[string]any{"role": "user", "content": "hello"}},
 		},
-		TokenIDs:       []int{1, 2345, 6789},
+		TokenIDs:       []uint32{1, 2345, 6789},
 		ResponseWriter: httptest.NewRecorder(),
 	}
 
@@ -259,7 +260,7 @@ func TestConditionalDecodeStep_CompletionsFormat_RewritesPrompt(t *testing.T) {
 		RequestID:      "req-1",
 		OriginalPath:   reqcommon.PathCompletions,
 		Body:           map[string]any{"model": testModelName, "prompt": "Hello"},
-		TokenIDs:       []int{1, 2345},
+		TokenIDs:       []uint32{1, 2345},
 		ResponseWriter: httptest.NewRecorder(),
 	}
 
@@ -289,6 +290,40 @@ func TestConditionalDecodeStep_UnreachableFormat_ReturnsError(t *testing.T) {
 	if _, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx); err == nil {
 		t.Fatal("expected an error for an unreachable request format")
 	}
+}
+
+// With forward_prompt_token_ids set, chat-shaped probes carry the rendered IDs
+// in kv_transfer_params.prompt_token_ids; multimodal, unrendered and
+// non-chat requests, and probes with the parameter unset, carry none.
+func TestConditionalDecodeStep_PromptTokenIDsInKVParams(t *testing.T) {
+	for _, tc := range promptTokenIDsCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), tc.params)
+			require.NoError(t, err)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:      tc.path,
+				TokenIDs:          tc.tokens,
+				MultimodalEntries: tc.entries,
+				Body:              map[string]any{"model": testModelName},
+			}
+			maps.Copy(reqCtx.Body, tc.extra)
+			body, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx)
+			require.NoError(t, err)
+			kvParams, _ := body[reqcommon.FieldKVTransferParams].(map[string]any)
+			got, ok := kvParams[reqcommon.FieldPromptTokenIDs]
+			require.Equal(t, tc.want, ok, "prompt_token_ids present (body %v)", body)
+			if tc.want {
+				require.Equal(t, tc.tokens, got)
+			}
+			_, onClientBody := reqCtx.Body[reqcommon.FieldKVTransferParams]
+			require.False(t, onClientBody, "prepareBody must not write to reqCtx.Body")
+		})
+	}
+}
+
+func TestConditionalDecodeStep_ForwardPromptTokenIDs_RejectsNonBool(t *testing.T) {
+	_, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{ParamForwardPromptTokenIDs: "yes"})
+	require.Error(t, err)
 }
 
 func TestConditionalDecodeStep_CacheHit_Streaming(t *testing.T) {
@@ -478,6 +513,47 @@ func TestConditionalDecodeStep_TransportError(t *testing.T) {
 			probeCount(t, reg, other), 1e-9,
 			"response-based bucket %q must not increment on transport failure", other,
 		)
+	}
+}
+
+// The client leaves while the worker is silent: the context error, not
+// ErrPipelineDone, and no probe result.
+func TestConditionalDecodeStep_ClientCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// The worker never answers; release lets srv.Close finish.
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		cancel()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	step, err := NewConditionalDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": testModelName},
+		ResponseWriter: recorder,
+	}
+
+	err = step.Execute(ctx, reqCtx)
+	require.ErrorIs(t, err, context.Canceled, "a cancelled probe must not read as a cache hit")
+	for _, result := range []string{
+		coordmetrics.ProbeResultServed,
+		coordmetrics.ProbeResultDeferred,
+		coordmetrics.ProbeResultError,
+		coordmetrics.ProbeResultTransportError,
+	} {
+		require.InDelta(t, 0.0, probeCount(t, reg, result), 1e-9, "no probe result for %q on client cancel", result)
 	}
 }
 

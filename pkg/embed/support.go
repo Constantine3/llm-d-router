@@ -28,9 +28,10 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	p2pconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/p2psource/constants"
-	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionid/constants"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout"
+	p2pconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/constants"
+	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionid/constants"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 	filtersessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/utilization"
 	scoresessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
@@ -115,7 +116,6 @@ var audited = map[string]bool{
 	"edf-ordering-policy":                      true,
 	"slo-deadline-ordering-policy":             true,
 	"static-usage-limit-policy":                true,
-	"static-usage-limit-policy-type":           true, // the policy's TypedName type
 	"strict-band-selection-policy":             true,
 	"priority-holdback-policy":                 true,
 	"soft-reflective-ceiling-policy":           true,
@@ -133,6 +133,14 @@ var audited = map[string]bool{
 	"anthropic-parser":   true,
 	"passthrough-parser": true,
 	"vertexai-parser":    true,
+	// The router adds it when a configuration lists no parsers. It claims only the systemone path
+	// suffix, which a simulated workload does not send, and is a pure function of the request and
+	// response bytes like the parsers above (no clock, goroutine, draw or HTTP call).
+	systemone.SystemOneParserType: true,
+	// The router adds it to every configuration (datalayer.NewPollStatusProducer). It only declares
+	// the PollStatus key of each polling source; the data-layer collector writes the status, and
+	// the plugin runs no code after construction.
+	"datalayer-poll-status": true,
 }
 
 // hostingReasons are plugin types the fork cannot host, with why: they read the wall clock,

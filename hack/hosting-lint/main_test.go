@@ -15,6 +15,39 @@ import (
 // an unrelated condition, and one after a Park that names another group; and two waits that state
 // the join, on the line above the Park and at its end.
 func TestBareWaitGroupWaitIsAUse(t *testing.T) {
+	uses := scanFixture(t)
+	got := map[string]int{}
+	for u, n := range uses {
+		if u.kind == "sync.WaitGroup.Wait" {
+			got[u.fn] += n
+		}
+	}
+	want := map[string]int{"BadBareWait": 1, "BadParkElsewhere": 1, "BadUnrelatedPark": 1, "BadParkNamesAnotherGroup": 1}
+	if len(got) != len(want) {
+		t.Fatalf("flagged waits %v, want %v", got, want)
+	}
+	for fn, n := range want {
+		if got[fn] != n {
+			t.Errorf("flagged waits %v, want %v", got, want)
+		}
+	}
+}
+
+func TestContextAfterFuncIsAUse(t *testing.T) {
+	got := map[string]int{}
+	for u, n := range scanFixture(t) {
+		if u.kind == "context.AfterFunc" {
+			got[u.fn] += n
+		}
+	}
+	if len(got) != 1 || got["BadAfterFunc"] != 1 {
+		t.Fatalf("flagged AfterFunc uses %v, want BadAfterFunc once", got)
+	}
+}
+
+// scanFixture scans every file of testdata/waitfixture.
+func scanFixture(t *testing.T) map[use]int {
+	t.Helper()
 	dir, err := filepath.Abs("testdata/waitfixture")
 	if err != nil {
 		t.Fatal(err)
@@ -40,19 +73,5 @@ func TestBareWaitGroupWaitIsAUse(t *testing.T) {
 			scanFile(pkg, f, filepath.Base(abs), src, uses)
 		}
 	}
-	got := map[string]int{}
-	for u, n := range uses {
-		if u.kind == "sync.WaitGroup.Wait" {
-			got[u.fn] += n
-		}
-	}
-	want := map[string]int{"BadBareWait": 1, "BadParkElsewhere": 1, "BadUnrelatedPark": 1, "BadParkNamesAnotherGroup": 1}
-	if len(got) != len(want) {
-		t.Fatalf("flagged waits %v, want %v", got, want)
-	}
-	for fn, n := range want {
-		if got[fn] != n {
-			t.Errorf("flagged waits %v, want %v", got, want)
-		}
-	}
+	return uses
 }

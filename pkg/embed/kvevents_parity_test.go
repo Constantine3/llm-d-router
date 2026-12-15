@@ -118,9 +118,8 @@ func TestEventBatchMatchesLLMDAdapters(t *testing.T) {
 		want := adapterEvents(t, vllm, []any{"AllBlocksCleared"})
 		requireSame(t, got, want)
 	})
-	t.Run("SGLang BlockStored with lora_id and lora_name: the name is dropped, as llm-d reads only the id", func(t *testing.T) {
+	t.Run("SGLang BlockStored with lora_id and lora_name: both are carried, as llm-d reads both", func(t *testing.T) {
 		seven := 7
-		// SGLang's lora_name is in the map form's payload; llm-d's adapter never reads it.
 		want := adapterEvents(t, sglang, map[string]any{"type": "BlockStored", "block_hashes": []any{uint64(1)},
 			"token_ids": []uint32{1, 2}, "block_size": 2, "lora_id": seven, "lora_name": "ad"})
 		got := embedEventsFrom(t, contract.EngineSGLang,

@@ -63,6 +63,11 @@ runs:
       id: build
       uses: docker/build-push-action@v6
       with:
+        # Build from the job's checkout. Without a context the action uses the
+        # Git context for github.ref, which for a pull request is the merge ref
+        # resolved again at build time, so a re-run or a late approval builds a
+        # different tree than the checked-out manifests deploy.
+        context: .
         file: ${{ inputs.docker-file }}
         push: ${{ inputs.push == 'true' }}
         # SBOM attestations turn the image into a manifest list which the
@@ -80,4 +85,7 @@ runs:
           COMMIT_SHA=${{ inputs.commit-sha || 'unknown' }}
           BUILD_REF=${{ inputs.build-ref || inputs.tag || 'unknown' }}
         cache-from: type=gha,scope=${{ inputs.image-name }}
-        cache-to: type=gha,mode=max,scope=${{ inputs.image-name }}
+        # Export layer caches only on main pushes and registry pushes so PR
+        # builds read main's cached layers without uploading blobs per push
+        # and evicting the 10 GB repository cache.
+        cache-to: ${{ (inputs.push == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && format('type=gha,mode=max,scope={0}', inputs.image-name) || '' }}

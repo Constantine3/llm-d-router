@@ -17,16 +17,18 @@ limitations under the License.
 package nohitlru
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
@@ -37,17 +39,11 @@ const (
 
 	// defaultLRUSize is the maximum number of endpoints we'll consider in the cache
 	defaultLRUSize = 1024
-
-	// defaultPrefillProfile is the name of the prefill profile
-	//
-	// This is currently hardcoded until we have a defined proper config interface.
-	// (See also https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/2104/	)
-	defaultPrefillProfile = "prefill"
 )
 
 // compile-time type assertions
 var _ scheduling.Scorer = &NoHitLRU{}
-var _ requestcontrol.PreRequest = &NoHitLRU{}
+var _ fwkrh.PreRequest = &NoHitLRU{}
 var _ plugin.ConsumerPlugin = &NoHitLRU{}
 var _ plugin.StateDumper = &NoHitLRU{}
 
@@ -250,25 +246,24 @@ func (s *NoHitLRU) scoreNeverUsedPods(scoredPods map[scheduling.Endpoint]float64
 	}
 }
 
-// scoreUsedPods assigns scores to endpoints based on their LRU position.
+// scoreUsedPods assigns scores to endpoints based on their relative LRU order among usedPods.
 // Pods that were least recently used for cold requests receive higher scores.
 func (s *NoHitLRU) scoreUsedPods(scoredEndpoints map[scheduling.Endpoint]float64, usedPods []scheduling.Endpoint, lruPosition map[string]int, neverUsedCount, totalEndpoints int) {
 	// Avoid possibility of dividing by zero.
 	if totalEndpoints <= 1 {
 		return
 	}
-	for _, endpoint := range usedPods {
-		endpointName := endpoint.GetMetadata().ID.String()
-		lruPos := lruPosition[endpointName]
+	// The LRU also holds endpoints that are not candidates here (other
+	// profiles, filtered or removed pods), so rank by order among usedPods.
+	slices.SortFunc(usedPods, func(a, b scheduling.Endpoint) int {
+		return cmp.Compare(lruPosition[a.GetMetadata().ID.String()], lruPosition[b.GetMetadata().ID.String()])
+	})
+	for i, endpoint := range usedPods {
 		// LRU keys are oldest to newest so rank 0 = oldest
 		// The never used endpoint count is added to the rank so that
 		// a never-used endpoint will always have the highest score.
-		rank := neverUsedCount + lruPos
-		score := 1.0 - float64(rank)/float64(totalEndpoints-1)
-		if score < 0 {
-			score = 0
-		}
-		scoredEndpoints[endpoint] = score
+		rank := neverUsedCount + i
+		scoredEndpoints[endpoint] = 1.0 - float64(rank)/float64(totalEndpoints-1)
 	}
 }
 
@@ -346,8 +341,8 @@ func (s *NoHitLRU) PreRequest(ctx context.Context, request *scheduling.Inference
 	if targetProfile, ok := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]; ok && targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
 		s.moveTargetPodToFront(ctx, request, targetProfile, schedulingResult.PrimaryProfileName)
 	}
-	if targetProfile, ok := schedulingResult.ProfileResults[defaultPrefillProfile]; ok && targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
-		s.moveTargetPodToFront(ctx, request, targetProfile, defaultPrefillProfile)
+	if targetProfile := schedulingResult.PrefillProfile(); targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
+		s.moveTargetPodToFront(ctx, request, targetProfile, schedulingResult.PrefillProfileName)
 	}
 	return nil
 }

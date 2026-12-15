@@ -23,9 +23,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/types"
 
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
 var (
@@ -66,7 +66,7 @@ func TestInferenceRequest_String_HasFields(t *testing.T) {
 	r := &InferenceRequest{
 		RequestID:   "req-1",
 		TargetModel: "llama-7b",
-		Body:        &fwkrh.InferenceRequestBody{},
+		Body:        &fwkrequest.InferenceRequestBody{},
 		Headers:     map[string]string{"x-trace": "abc"},
 	}
 	s := r.String()
@@ -96,6 +96,62 @@ func TestNewEndpoint_CopiesInputs(t *testing.T) {
 	v, ok := ep.Get(testKeyK)
 	assert.True(t, ok)
 	assert.Equal(t, cloneableString("value"), v)
+
+	// mutating original attributes must not affect endpoint created via NewEndpoint
+	attr.Put(testKeyK, cloneableString("mutated"))
+	v, ok = ep.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("value"), v)
+}
+
+func TestNewEndpointFromSnapshot_CopyOnWriteAttributes(t *testing.T) {
+	base := fwkdl.NewAttributes()
+	base.Put(testKeyK, cloneableString("shared"))
+
+	ep1 := NewEndpointFromSnapshot(newTestMetadata("pod-1"), newTestMetrics(), base)
+	ep2 := NewEndpointFromSnapshot(newTestMetadata("pod-1"), newTestMetrics(), base)
+
+	// Both snapshots read through to the shared base attributes.
+	v, ok := ep1.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("shared"), v)
+
+	// Per-request Put stays local to ep1 and does not affect base or ep2.
+	ep1.Put(testKeyK, cloneableString("ep1-override"))
+	ep1.Put(testKeyExtra, cloneableString("ep1-only"))
+
+	v, ok = ep1.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("ep1-override"), v)
+
+	v, ok = base.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("shared"), v)
+	_, ok = base.Get(testKeyExtra)
+	assert.False(t, ok)
+
+	v, ok = ep2.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("shared"), v)
+	_, ok = ep2.Get(testKeyExtra)
+	assert.False(t, ok)
+
+	// Peek reads through to base for untouched snapshots and sees local overlay writes.
+	peek1, ok := ep1.(*endpoint).Peek(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("ep1-override"), peek1)
+
+	peek2, ok := ep2.(*endpoint).Peek(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("shared"), peek2)
+
+	// Nil base is safe to read and write.
+	nilEp := NewEndpointFromSnapshot(newTestMetadata("pod-nil"), newTestMetrics(), nil)
+	assert.Empty(t, nilEp.Keys())
+	nilEp.Put(testKeyK, cloneableString("v"))
+	v, ok = nilEp.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("v"), v)
 }
 
 func TestNewEndpoint_NilAttributeUsesDefault(t *testing.T) {
@@ -193,6 +249,15 @@ func TestScoredEndpointComparer(t *testing.T) {
 
 	other := NewEndpoint(newTestMetadata("pod-other"), newTestMetrics(), nil)
 	assert.False(t, ScoredEndpointComparer(ScoredEndpoint{Endpoint: a, Score: 1}, ScoredEndpoint{Endpoint: other, Score: 1}))
+}
+
+func TestEndpointScores(t *testing.T) {
+	scored := []*ScoredEndpoint{
+		{Endpoint: NewEndpoint(newTestMetadata("pod1"), newTestMetrics(), nil), Score: 2},
+		{Endpoint: NewEndpoint(newTestMetadata("pod2"), newTestMetrics(), nil), Score: 0.5},
+	}
+
+	assert.Equal(t, map[string]float64{"ns/pod1": 2, "ns/pod2": 0.5}, EndpointScores(scored).MarshalLog())
 }
 
 func TestProfileRunResult_FirstEndpoint(t *testing.T) {

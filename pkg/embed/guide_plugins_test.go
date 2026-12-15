@@ -141,6 +141,7 @@ plugins:
       blockSizeTokens: 16
     kvEventsConfig:
       zmqEndpoint: tcp://0.0.0.0:5557
+      allowUntrustedPublishers: true
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false
@@ -190,7 +191,7 @@ func newRenderPool(t *testing.T, cfg string, ready, notReady int) *renderPool {
 	}
 	rt.Settle()
 	rt.Advance(200 * time.Millisecond)
-	rp.refPool = &refPool{t: t, rt: rt, r: r}
+	rp.refPool = &refPool{t: t, rt: rt, r: r, text: true} // a token-ID prompt is not rendered
 	rp.calls = nil
 	return rp
 }

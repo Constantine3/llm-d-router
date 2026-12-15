@@ -17,6 +17,7 @@ limitations under the License.
 package embed
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -31,8 +32,10 @@ import (
 	contract "github.com/llm-d/llm-d-router/blisembed"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix"
-	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionid/constants"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
+	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionid/constants"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity"
 	filtersessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	scoresessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
@@ -142,6 +145,19 @@ type configDoc struct {
 	// profiles; topologyOK is false when it does not parse so (no topology fact is reported).
 	topology   topologyDoc
 	topologyOK bool
+	// crossReplica is the document's two cross-replica blocks; crossReplicaOK is false when it
+	// does not parse so.
+	crossReplica   crossReplicaDoc
+	crossReplicaOK bool
+}
+
+type crossReplicaDoc struct {
+	FlowControl struct {
+		CrossReplica any `json:"crossReplica"`
+	} `json:"flowControl"`
+	DataLayer struct {
+		CrossReplica any `json:"crossReplica"`
+	} `json:"dataLayer"`
 }
 
 type topologyDoc struct {
@@ -162,6 +178,7 @@ func readConfig(raw []byte) configDoc {
 	}
 	doc.builtin = len(raw) == 0
 	doc.topologyOK = yaml.Unmarshal(raw, &doc.topology) == nil
+	doc.crossReplicaOK = yaml.Unmarshal(raw, &doc.crossReplica) == nil
 	return doc
 }
 
@@ -281,10 +298,15 @@ func approxIndexFacts(name string, params map[string]any) contract.ApproxPrefixI
 	}
 	follows, entries, block, floor, err := approximateprefix.IndexShape(raw)
 	if err != nil {
+		raw = nil
 		follows, entries, block, floor, _ = approximateprefix.IndexShape(nil)
 	}
-	return contract.ApproxPrefixIndex{Name: name, FollowsEndpoint: follows, EntriesPerEndpoint: entries,
+	ix := contract.ApproxPrefixIndex{Name: name, FollowsEndpoint: follows, EntriesPerEndpoint: entries,
 		BlockTokens: block, MinBlockTokens: floor}
+	if follows {
+		ix.FollowsHBM, ix.FollowsOffload, _ = approximateprefix.IndexCapacityTiers(raw) // raw decoded above
+	}
+	return ix
 }
 
 // sessionIdentityFacts are the places a session plugin reads the session identifier: one per
@@ -361,11 +383,23 @@ func topologyExtractorFacts(name string, params map[string]any) contract.Topolog
 //     pool's endpoints and a round-robin cursor, which the router's endpoint events keep; the
 //     host's assumption is that a render call takes no simulated time (as with a fixed url);
 //   - a precise-prefix-cache-producer whose index is in Redis reaches the network, and the
-//     cost-aware index ranges a sync.Map, so its order is not reproducible;
+//     cost-aware index ranges a sync.Map, so its order is not reproducible; its kvEventsConfig
+//     concurrency must be positive, as kvevents.NewPool requires, though the hosted pool runs no
+//     workers;
+//   - flowControl.crossReplica and dataLayer.crossReplica share state with other router
+//     replicas, and BLIS runs one router replica (LIF-6);
 //   - a prefix-cache-affinity-filter whose load gate reads TTFT from the latency predictor
 //     (ttftSource latencyPredictor) consumes an external service; its default source,
 //     prefillThroughput, reads the in-flight load.
 func hostingRefusal(doc configDoc) error {
+	if doc.crossReplicaOK {
+		if enabled(doc.crossReplica.FlowControl.CrossReplica) {
+			return errors.New("flowControl.crossReplica is set; BLIS runs one router replica (LIF-6)")
+		}
+		if enabled(doc.crossReplica.DataLayer.CrossReplica) {
+			return errors.New("dataLayer.crossReplica is set; BLIS runs one router replica (LIF-6)")
+		}
+	}
 	if doc.topologyOK {
 		if err := topologyRefusal(doc.topology); err != nil {
 			return err
@@ -377,26 +411,57 @@ func hostingRefusal(doc configDoc) error {
 	for _, p := range doc.plugins {
 		switch p.Type {
 		case "token-producer":
-			v, _ := p.Parameters["vllm"].(map[string]any)
-			d, _ := v["endpointDiscovery"].(map[string]any)
-			if enabled(d["discoverModelLimits"]) {
+			// The plugin's config type is unexported; this mirrors its fields and json tags, so
+			// encoding/json matches the keys as the plugin's own decode does.
+			var cfg struct {
+				VLLM *struct {
+					EndpointDiscovery *struct {
+						DiscoverModelLimits bool `json:"discoverModelLimits"`
+					} `json:"endpointDiscovery"`
+				} `json:"vllm"`
+			}
+			if decodeParameters(p.Parameters, &cfg) != nil { // the router's own decoding fails
+				continue
+			}
+			if cfg.VLLM != nil && cfg.VLLM.EndpointDiscovery != nil && cfg.VLLM.EndpointDiscovery.DiscoverModelLimits {
 				return fmt.Errorf("plugin %q probes model limits (vllm.endpointDiscovery.discoverModelLimits) on a 30 s "+
 					"wall-clock schedule outside the simulation; leave discoverModelLimits off, give its vLLM backend a "+
 					"fixed url, or use the estimate backend", p.name())
 			}
 		case "prefix-cache-affinity-filter":
-			if src, _ := p.Parameters["ttftSource"].(string); src == "latencyPredictor" {
+			cfg := prefixcacheaffinity.DefaultConfig
+			if decodeParameters(p.Parameters, &cfg) != nil {
+				continue
+			}
+			if cfg.TTFTSource == prefixcacheaffinity.TTFTSourceLatencyPredictor {
 				return fmt.Errorf("plugin %q reads TTFT from the latency predictor (ttftSource latencyPredictor), an "+
 					"external service; use ttftSource prefillThroughput, which reads the in-flight load", p.name())
 			}
 		case "precise-prefix-cache-producer":
-			indexer, _ := p.Parameters["indexerConfig"].(map[string]any)
-			index, _ := indexer["kvBlockIndexConfig"].(map[string]any)
-			if enabled(index["redisConfig"]) {
-				return fmt.Errorf("plugin %q keeps its index in Redis, an external service", p.name())
+			// The plugin's own parser, so an empty block enables its backend with defaults as it does there.
+			var raw *json.Decoder
+			if p.Parameters != nil {
+				b, err := json.Marshal(p.Parameters)
+				if err != nil {
+					continue
+				}
+				raw = json.NewDecoder(bytes.NewReader(b))
 			}
-			if enabled(index["costAwareMemoryConfig"]) {
-				return fmt.Errorf("plugin %q uses the cost-aware index, whose lookups range a sync.Map in no fixed order", p.name())
+			parsed, err := preciseprefixcache.ConfigParser(raw, nil)
+			if err != nil {
+				continue
+			}
+			cfg := parsed.(preciseprefixcache.PluginConfig)
+			if index := cfg.IndexerConfig.KVBlockIndexConfig; index != nil {
+				if index.RedisConfig != nil {
+					return fmt.Errorf("plugin %q keeps its index in Redis, an external service", p.name())
+				}
+				if index.CostAwareMemoryConfig != nil {
+					return fmt.Errorf("plugin %q uses the cost-aware index, whose lookups range a sync.Map in no fixed order", p.name())
+				}
+			}
+			if events := cfg.KVEventsConfig; events != nil && events.Concurrency <= 0 {
+				return fmt.Errorf("plugin %q sets kvEventsConfig.concurrency %d; the router refuses a value that is not positive", p.name(), events.Concurrency)
 			}
 		}
 	}
@@ -445,6 +510,19 @@ func topologyRefusal(doc topologyDoc) error {
 
 // enabled reports whether a configuration value switches a feature on: true, or a non-empty
 // block of settings.
+// decodeParameters decodes a plugin's parameters into cfg with encoding/json, as the router's
+// loader hands them to the plugin: keys match case-insensitively.
+func decodeParameters(params map[string]any, cfg any) error {
+	if params == nil {
+		return nil
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, cfg)
+}
+
 func enabled(v any) bool {
 	switch v := v.(type) {
 	case bool:

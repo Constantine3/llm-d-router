@@ -44,9 +44,50 @@ import (
 
 const testHash = "abc123"
 
+// promptTokenIDsCase is a request shape and whether a step built with params
+// sends the rendered IDs in kv_transfer_params.prompt_token_ids for it.
+type promptTokenIDsCase struct {
+	name    string
+	params  map[string]any
+	path    string
+	tokens  []uint32
+	entries []pipeline.MultimodalEntry
+	extra   map[string]any
+	want    bool
+}
+
+// promptTokenIDsCases covers the sendsPromptTokenIDs rule that the prefill,
+// decode and conditional-decode steps share.
+func promptTokenIDsCases() []promptTokenIDsCase {
+	image := []pipeline.MultimodalEntry{{Modality: reqcommon.ModalityImage, Hash: testImageHash}}
+	forward := map[string]any{ParamForwardPromptTokenIDs: true}
+	return []promptTokenIDsCase{
+		{name: "chat", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, want: true},
+		{name: "responses", params: forward, path: reqcommon.PathResponses, tokens: []uint32{1, 2, 3}, want: true},
+		{name: "messages", params: forward, path: reqcommon.PathMessages, tokens: []uint32{1, 2, 3}, want: true},
+		{name: "multimodal", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, entries: image},
+		{name: "echo", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("true")}},
+		{name: "return_prompt_text", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldReturnPromptText: json.RawMessage("true")}},
+		{name: "return_prompt_text_on_responses", params: forward, path: reqcommon.PathResponses, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldReturnPromptText: json.RawMessage("true")}, want: true},
+		{name: "not_rendered", params: forward, path: reqcommon.PathChatCompletions},
+		{name: "generate", params: forward, path: reqcommon.PathVLLMGenerate, tokens: []uint32{1, 2, 3}},
+		{name: "completions", params: forward, path: reqcommon.PathCompletions, tokens: []uint32{1, 2, 3}},
+		{name: "off_by_default", params: map[string]any{}, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}},
+		{name: "off", params: map[string]any{ParamForwardPromptTokenIDs: false}, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}},
+	}
+}
+
 // testKwargs is a base64 tensor blob standing in for a real (non-cache-hit)
 // kwargs_data entry.
 const testKwargs = "dGVuc29y"
+
+// Per-image stand-ins used across prefill/render feature tests.
+const (
+	testKwargsA   = "dGVuc29yLWE="
+	testKwargsB   = "dGVuc29yLWI="
+	testMetadataA = "bWV0YS1h"
+	testMetadataB = "bWV0YS1i"
+)
 
 func TestReadErrorBody_CapsOversizedBody(t *testing.T) {
 	body := readErrorBody(strings.NewReader(strings.Repeat("a", maxErrorBodySize*4)))
@@ -62,26 +103,71 @@ func TestReadErrorBody_ReturnsSmallBodyVerbatim(t *testing.T) {
 	}
 }
 
+func TestParseWorkerFormat(t *testing.T) {
+	valid := []struct {
+		name   string
+		params map[string]any
+		want   string
+	}{
+		{name: "unset_defaults_to_passthrough", params: nil, want: config.WorkerFormatPassthrough},
+		{name: "empty_string_defaults_to_passthrough", params: map[string]any{config.ParamWorkerFormat: ""}, want: config.WorkerFormatPassthrough},
+		{name: "passthrough", params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough}, want: config.WorkerFormatPassthrough},
+		{name: "tokens", params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens}, want: config.WorkerFormatTokens},
+		{name: "deprecated_true", params: map[string]any{config.ParamUseOpenAIFormat: true}, want: config.WorkerFormatPassthrough},
+		{name: "deprecated_false", params: map[string]any{config.ParamUseOpenAIFormat: false}, want: config.WorkerFormatTokens},
+		{name: "deprecated_nil_defaults_to_passthrough", params: map[string]any{config.ParamUseOpenAIFormat: nil}, want: config.WorkerFormatPassthrough},
+	}
+	for _, tt := range valid {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseWorkerFormat(tt.params)
+			if err != nil {
+				t.Fatalf("parseWorkerFormat(%v) error = %v", tt.params, err)
+			}
+			if got != tt.want {
+				t.Errorf("parseWorkerFormat(%v) = %q, want %q", tt.params, got, tt.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name   string
+		params map[string]any
+	}{
+		{name: "unknown_value", params: map[string]any{config.ParamWorkerFormat: "openai"}},
+		{name: "non_string_worker_format", params: map[string]any{config.ParamWorkerFormat: true}},
+		{name: "non_bool_deprecated_key", params: map[string]any{config.ParamUseOpenAIFormat: "false"}},
+		{name: "both_keys_set", params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough, config.ParamUseOpenAIFormat: true}},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := parseWorkerFormat(tt.params); err == nil {
+				t.Fatalf("parseWorkerFormat(%v) error = nil, want failure", tt.params)
+			}
+		})
+	}
+}
+
 func TestResolveFormat(t *testing.T) {
 	tests := []struct {
-		name            string
-		useOpenAIFormat bool
-		path            string
-		want            reqcommon.APIType
+		name         string
+		workerFormat string
+		path         string
+		want         reqcommon.APIType
 	}{
-		{name: "chat completions with openai format", useOpenAIFormat: true, path: reqcommon.PathChatCompletions, want: reqcommon.APITypeChatCompletions},
-		{name: "chat completions without openai format collapses to generate", path: reqcommon.PathChatCompletions, want: reqcommon.APITypeVLLMGenerate},
-		{name: "completions ignores openai format", path: reqcommon.PathCompletions, want: reqcommon.APITypeCompletions},
-		{name: "generate", useOpenAIFormat: true, path: reqcommon.PathVLLMGenerate, want: reqcommon.APITypeVLLMGenerate},
-		{name: "responses with openai format", useOpenAIFormat: true, path: reqcommon.PathResponses, want: reqcommon.APITypeResponses},
-		{name: "responses without openai format collapses to generate", path: reqcommon.PathResponses, want: reqcommon.APITypeVLLMGenerate},
-		{name: "messages with openai format", useOpenAIFormat: true, path: reqcommon.PathMessages, want: reqcommon.APITypeMessages},
-		{name: "messages without openai format collapses to generate", path: reqcommon.PathMessages, want: reqcommon.APITypeVLLMGenerate},
+		{name: "chat_completions_passthrough", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathChatCompletions, want: reqcommon.APITypeChatCompletions},
+		{name: "chat_completions_empty_defaults_to_passthrough", workerFormat: "", path: reqcommon.PathChatCompletions, want: reqcommon.APITypeChatCompletions},
+		{name: "chat_completions_tokens_collapses_to_generate", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathChatCompletions, want: reqcommon.APITypeVLLMGenerate},
+		{name: "completions_ignores_worker_format", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathCompletions, want: reqcommon.APITypeCompletions},
+		{name: "generate", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathVLLMGenerate, want: reqcommon.APITypeVLLMGenerate},
+		{name: "responses_passthrough", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathResponses, want: reqcommon.APITypeResponses},
+		{name: "responses_tokens_collapses_to_generate", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathResponses, want: reqcommon.APITypeVLLMGenerate},
+		{name: "messages_passthrough", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathMessages, want: reqcommon.APITypeMessages},
+		{name: "messages_tokens_collapses_to_generate", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathMessages, want: reqcommon.APITypeVLLMGenerate},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := resolveFormat(tt.useOpenAIFormat, tt.path); got != tt.want {
-				t.Errorf("resolveFormat(%t, %q) = %v, want %v", tt.useOpenAIFormat, tt.path, got, tt.want)
+			if got := resolveFormat(tt.workerFormat, tt.path); got != tt.want {
+				t.Errorf("resolveFormat(%q, %q) = %v, want %v", tt.workerFormat, tt.path, got, tt.want)
 			}
 		})
 	}
@@ -91,18 +177,23 @@ func TestExtractTokenIDs(t *testing.T) {
 	tests := []struct {
 		name    string
 		input   any
-		want    []int
+		want    []uint32
 		wantErr bool
 	}{
-		{name: "valid", input: []any{float64(1), float64(2345), float64(6789)}, want: []int{1, 2345, 6789}},
+		{name: "valid", input: []any{float64(1), float64(2345), float64(6789)}, want: []uint32{1, 2345, 6789}},
 		{name: "nil", input: nil, wantErr: true},
 		{name: "not_array", input: "hello", wantErr: true},
 		{name: "empty_array", input: []any{}, wantErr: true},
 		{name: "negative_token", input: []any{float64(-1)}, wantErr: true},
 		{name: "non_integer_token", input: []any{float64(1.5)}, wantErr: true},
 		{name: "overflow_float_token", input: []any{float64(1e19)}, wantErr: true},
+		{name: "token_above_uint32", input: []any{float64(5000000000)}, wantErr: true},
 		{name: "string_element", input: []any{"abc"}, wantErr: true},
 		{name: "bool_element", input: []any{true}, wantErr: true},
+		{name: "json_number", input: []any{json.Number("1"), json.Number("2345")}, want: []uint32{1, 2345}},
+		{name: "json_number_non_integer", input: []any{json.Number("1.5")}, wantErr: true},
+		{name: "json_number_overflow", input: []any{json.Number("9223372036854775808")}, wantErr: true},
+		{name: "float_at_2_pow_63", input: []any{float64(1 << 63)}, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,6 +201,9 @@ func TestExtractTokenIDs(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
+				}
+				if !errors.Is(err, pipeline.ErrBadRequest) {
+					t.Fatalf("expected ErrBadRequest, got %v", err)
 				}
 				return
 			}
@@ -238,6 +332,33 @@ func TestExtractMultimodalEntries(t *testing.T) {
 		}
 		if !errors.Is(err, pipeline.ErrBadRequest) {
 			t.Errorf("expected ErrBadRequest, got %v", err)
+		}
+	})
+
+	t.Run("mm_metadata_on_inbound_is_ignored", func(t *testing.T) {
+		// On the inbound generate leg this parser runs exactly when EncodeStep
+		// is skipped (both switch on the same DetectAPIType of the request
+		// path), so the client-supplied metadata has no consumer: ECTransferParams
+		// stays empty and prefill's per-entry choice falls back to kwargs_data.
+		// The field is therefore neither parsed nor rejected -- a client that
+		// sends it must not break, and must not gain anything either.
+		features := map[string]any{
+			"mm_hashes": map[string]any{"image": []any{"hash1", "hash2"}},
+			"mm_placeholders": map[string]any{"image": []any{
+				map[string]any{"offset": float64(1), "length": float64(3)},
+				map[string]any{"offset": float64(5), "length": float64(2)},
+			}},
+			"kwargs_data": map[string]any{"image": []any{"d1", "d2"}},
+			"mm_metadata": map[string]any{"image": []any{"m1", nil}},
+		}
+		entries, err := extractMultimodalEntries(features)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, e := range entries {
+			if e.MMMetadata != "" {
+				t.Fatalf("entry %d metadata: got %q, want empty: inbound metadata must stay unread", i, e.MMMetadata)
+			}
 		}
 	})
 
@@ -395,7 +516,7 @@ func TestExtractMultimodalEntries(t *testing.T) {
 	// A negative offset or length must be rejected here: EncodeStep indexes
 	// token_ids[offset] and allocates make([]int, 1+length), so a negative value
 	// panics downstream. This guard is the only thing preventing that, so it is
-	// exercised directly. Do not weaken anyToNonNegativeInt to a plain int parse.
+	// exercised directly. Do not weaken reqcommon.NonNegativeInt to a plain int parse.
 	for _, tc := range []struct {
 		name   string
 		offset float64
@@ -478,7 +599,7 @@ func mmImageKwargs(t *testing.T, features map[string]any) []any {
 	return decoded[string(reqcommon.ModalityImage)]
 }
 
-func TestBuildMMFeatures_CacheHitSentinelSerializesAsNull(t *testing.T) {
+func TestBuildPrefillMMFeatures_CacheHitSentinelSerializesAsNull(t *testing.T) {
 	// The empty-string KwargsData is the "resolve from cache" sentinel. On the
 	// wire it must be JSON null, not "": vLLM decodes "" as an inline tensor and
 	// fails with "Input data was truncated", while null means a cache-hit item.
@@ -487,7 +608,9 @@ func TestBuildMMFeatures_CacheHitSentinelSerializesAsNull(t *testing.T) {
 	}
 
 	t.Run("all cache-hit -> all null", func(t *testing.T) {
-		features := buildMMFeatures([]pipeline.MultimodalEntry{entry(""), entry("")}, true)
+		// nil ecTransferParams: every entry lacks an EC descriptor, so the
+		// per-entry decision keeps them on kwargs_data (as null sentinels).
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{entry(""), entry("")}, nil)
 		items := mmImageKwargs(t, features)
 		if len(items) != 2 {
 			t.Fatalf("expected 2 kwargs_data entries, got %d: %v", len(items), items)
@@ -505,59 +628,148 @@ func TestBuildMMFeatures_CacheHitSentinelSerializesAsNull(t *testing.T) {
 	})
 
 	t.Run("mixed batch keeps inline, nulls cache hits", func(t *testing.T) {
-		features := buildMMFeatures([]pipeline.MultimodalEntry{entry(testKwargs), entry("")}, true)
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{entry(testKwargs), entry("")}, nil)
 		items := mmImageKwargs(t, features)
 		if len(items) != 2 || items[0] != testKwargs || items[1] != nil {
 			t.Fatalf("expected [\"dGVuc29y\", null], got %#v", items)
 		}
 	})
+}
 
-	t.Run("includeKwargs=false omits the field", func(t *testing.T) {
-		features := buildMMFeatures([]pipeline.MultimodalEntry{entry("")}, false)
-		if _, ok := features["kwargs_data"]; ok {
-			t.Errorf("expected kwargs_data absent when includeKwargs is false")
+func TestBuildPrefillMMFeatures_PerEntryDecision(t *testing.T) {
+	entry := func(hash, kwargs, metadata string) pipeline.MultimodalEntry {
+		return pipeline.MultimodalEntry{
+			Modality:    reqcommon.ModalityImage,
+			Hash:        hash,
+			KwargsData:  kwargs,
+			MMMetadata:  metadata,
+			Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3},
+		}
+	}
+	ec := func(hashes ...string) map[string]any {
+		m := make(map[string]any, len(hashes))
+		for _, h := range hashes {
+			m[h] = map[string]any{"peer_port": 5501}
+		}
+		return m
+	}
+
+	t.Run("empty entries returns nil", func(t *testing.T) {
+		if got := buildPrefillMMFeatures(nil, nil); got != nil {
+			t.Errorf("expected nil for empty entries, got %#v", got)
+		}
+	})
+
+	t.Run("all entries covered -> all metadata, all kwargs null", func(t *testing.T) {
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{
+			entry("h1", testKwargsA, testMetadataA),
+			entry("h2", testKwargsB, testMetadataB),
+		}, ec("h1", "h2"))
+		kw := mmImageField(t, features, "kwargs_data")
+		md := mmImageField(t, features, "mm_metadata")
+		if len(kw) != 2 || kw[0] != nil || kw[1] != nil {
+			t.Errorf("expected kwargs_data=[null,null], got %#v", kw)
+		}
+		if len(md) != 2 || md[0] != testMetadataA || md[1] != testMetadataB {
+			t.Errorf("expected mm_metadata=[A,B], got %#v", md)
+		}
+	})
+
+	t.Run("no EC -> all kwargs, all metadata null", func(t *testing.T) {
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{
+			entry("h1", testKwargsA, testMetadataA),
+			entry("h2", testKwargsB, ""),
+		}, ec())
+		kw := mmImageField(t, features, "kwargs_data")
+		md := mmImageField(t, features, "mm_metadata")
+		if len(kw) != 2 || kw[0] != testKwargsA || kw[1] != testKwargsB {
+			t.Errorf("expected kwargs_data=[A,B], got %#v", kw)
+		}
+		if len(md) != 2 || md[0] != nil || md[1] != nil {
+			t.Errorf("expected mm_metadata=[null,null], got %#v", md)
+		}
+	})
+
+	t.Run("partial EC -> per-entry split with complementary nulls", func(t *testing.T) {
+		// Regression for the partial-coverage case: one encode sub-request
+		// returned no descriptor (nixlEC.MergeEncodeResponse logs a warning
+		// and continues). The covered entry ships mm_metadata with a null
+		// kwargs_data slot; the uncovered entry ships kwargs_data with a
+		// null mm_metadata slot. vLLM's per-item merge reassembles each.
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{
+			entry("h1", testKwargsA, testMetadataA),
+			entry("h2", testKwargsB, testMetadataB),
+		}, ec("h1"))
+		kw := mmImageField(t, features, "kwargs_data")
+		md := mmImageField(t, features, "mm_metadata")
+		if len(kw) != 2 || kw[0] != nil || kw[1] != testKwargsB {
+			t.Errorf("expected kwargs_data=[null,B], got %#v", kw)
+		}
+		if len(md) != 2 || md[0] != testMetadataA || md[1] != nil {
+			t.Errorf("expected mm_metadata=[A,null], got %#v", md)
+		}
+	})
+
+	t.Run("partial metadata -> covered-but-empty entry falls back to kwargs", func(t *testing.T) {
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{
+			entry("h1", testKwargsA, testMetadataA),
+			entry("h2", testKwargsB, ""),
+		}, ec("h1", "h2"))
+		kw := mmImageField(t, features, "kwargs_data")
+		md := mmImageField(t, features, "mm_metadata")
+		if len(kw) != 2 || kw[0] != nil || kw[1] != testKwargsB {
+			t.Errorf("expected kwargs_data=[null,B], got %#v", kw)
+		}
+		if len(md) != 2 || md[0] != testMetadataA || md[1] != nil {
+			t.Errorf("expected mm_metadata=[A,null], got %#v", md)
+		}
+	})
+
+	t.Run("both fields absent (cache-hit everywhere) -> all null in both arrays", func(t *testing.T) {
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{
+			entry("h1", "", ""),
+			entry("h2", "", ""),
+		}, ec("h1", "h2"))
+		kw := mmImageField(t, features, "kwargs_data")
+		md := mmImageField(t, features, "mm_metadata")
+		if len(kw) != 2 || kw[0] != nil || kw[1] != nil {
+			t.Errorf("expected kwargs_data=[null,null], got %#v", kw)
+		}
+		if len(md) != 2 || md[0] != nil || md[1] != nil {
+			t.Errorf("expected mm_metadata=[null,null], got %#v", md)
+		}
+	})
+
+	t.Run("mm_hashes and mm_placeholders parallel to per-entry arrays", func(t *testing.T) {
+		features := buildPrefillMMFeatures([]pipeline.MultimodalEntry{
+			entry("h1", testKwargsA, testMetadataA),
+			entry("h2", testKwargsB, testMetadataB),
+		}, ec("h1"))
+		hashes := features["mm_hashes"].(map[reqcommon.Modality][]string)[reqcommon.ModalityImage]
+		if len(hashes) != 2 || hashes[0] != "h1" || hashes[1] != "h2" {
+			t.Errorf("unexpected mm_hashes: %#v", hashes)
+		}
+		placeholders := features["mm_placeholders"].(map[reqcommon.Modality][]any)[reqcommon.ModalityImage]
+		if len(placeholders) != 2 {
+			t.Fatalf("expected 2 placeholders, got %d", len(placeholders))
 		}
 	})
 }
 
-// Entries with mixed Modality values must produce output maps with one key per
-// distinct modality.
-func TestBuildMMFeatures_GroupsByModality(t *testing.T) {
-	entries := []pipeline.MultimodalEntry{
-		{Modality: reqcommon.ModalityImage, Hash: "img-a", KwargsData: "k-img-a",
-			Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
-		{Modality: reqcommon.ModalityAudio, Hash: "aud-a", KwargsData: "k-aud-a",
-			Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
-		{Modality: reqcommon.ModalityImage, Hash: "img-b", KwargsData: "",
-			Placeholder: pipeline.PlaceholderRange{Offset: 8, Length: 1}},
-		{Modality: reqcommon.ModalityVideo, Hash: "vid-a", KwargsData: "k-vid-a",
-			Placeholder: pipeline.PlaceholderRange{Offset: 10, Length: 5}},
+// mmImageField reads features[field].image as []any after a JSON round-trip,
+// so the test sees the on-wire shape (the cache-hit sentinel must be null,
+// not ""). Reused across kwargs_data and mm_metadata assertions.
+func mmImageField(t *testing.T, features map[string]any, field string) []any {
+	t.Helper()
+	raw, err := json.Marshal(features[field])
+	if err != nil {
+		t.Fatalf("marshal %s: %v", field, err)
 	}
-	features := buildMMFeatures(entries, true)
-
-	hashes, ok := features["mm_hashes"].(map[reqcommon.Modality][]string)
-	if !ok {
-		t.Fatalf("mm_hashes must be map[reqcommon.Modality][]string, got %T", features["mm_hashes"])
+	var decoded map[string][]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal %s: %v", field, err)
 	}
-	if got, want := hashes[reqcommon.ModalityImage], []string{"img-a", "img-b"}; !equalStringSlices(got, want) {
-		t.Errorf("mm_hashes[image] = %v, want %v", got, want)
-	}
-	if got, want := hashes[reqcommon.ModalityAudio], []string{"aud-a"}; !equalStringSlices(got, want) {
-		t.Errorf("mm_hashes[audio] = %v, want %v", got, want)
-	}
-	if got, want := hashes[reqcommon.ModalityVideo], []string{"vid-a"}; !equalStringSlices(got, want) {
-		t.Errorf("mm_hashes[video] = %v, want %v", got, want)
-	}
-
-	// kwargs_data preserves the cache-hit-sentinel (empty -> nil) per-modality.
-	kwargs, ok := features["kwargs_data"].(map[reqcommon.Modality][]any)
-	if !ok {
-		t.Fatalf("kwargs_data must be map[reqcommon.Modality][]any, got %T", features["kwargs_data"])
-	}
-	imgKwargs := kwargs[reqcommon.ModalityImage]
-	if len(imgKwargs) != 2 || imgKwargs[0] != "k-img-a" || imgKwargs[1] != nil {
-		t.Errorf("kwargs_data[image] = %v, want [k-img-a, nil]", imgKwargs)
-	}
+	return decoded[string(reqcommon.ModalityImage)]
 }
 
 // The invariant guard render runs before the pipeline reads entries. An
@@ -836,18 +1048,6 @@ func TestExtractMultimodalEntries_EmptyModalityListAccepted(t *testing.T) {
 			}
 		})
 	}
-}
-
-func equalStringSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func TestGatewayHeaders(t *testing.T) {

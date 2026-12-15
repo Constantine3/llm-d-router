@@ -6,5 +6,17 @@
 # product-only (no check reads pull request text or commit trailers): upstream's
 # ci-signed-commits.yaml (128 lines) and release-notes-validate.yaml (66 lines) are deleted,
 # and a deletion counts as the lines it removes. The rest of the change is 414 lines.
-upstream_base = b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92
-max_changed_upstream_lines = 610
+#
+# It is 897 on llm-d-router v1.1.0, the measured total with no headroom (inference-sim#3049).
+# The two deleted workflows count 193. Of the rest, 98 are datalayer/collector.go: v1.1.0
+# rewrote the collector loop, and it stays on the runtime's Every under the name
+# "datalayer-collector/<id>", which the host's scrape jitter, warm start and idle fast-forward
+# key on. 67 are cmd/epp/runner/runner.go, where one director assembly serves the runner and
+# Embed and replaces the copy of it the fork kept in assemble_director.go. The remainder is the
+# in-place hosting of the clock, timers, goroutines, random draws, map order and calls that
+# v1.1.0 adds on decision paths, across 75 files. Hooks stay in upstream's code, not in copies
+# of it, so that no routing logic has a second implementation.
+# +2 (899): the hosted precise-prefix producer refuses an unregistered KV-events engine type in
+# place, as New does outside a host (review of llm-d-router#33).
+upstream_base = 16d145f3078621f2ed4a7b795259be4692c58505
+max_changed_upstream_lines = 899

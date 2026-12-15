@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -107,7 +108,7 @@ flowControl:
   enableEviction: true
 `
 
-// kvConfig is llm-d's deploy/config/sim-epp-kvcache-config.yaml with its model and a render URL
+// kvConfig is llm-d's test/e2e/artifacts/config/sim-epp-kvcache-config.yaml with its model and a render URL
 // the suite's engines answer.
 const kvConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -123,6 +124,7 @@ plugins:
       blockSizeTokens: 16
     kvEventsConfig:
       zmqEndpoint: tcp://0.0.0.0:5557
+      allowUntrustedPublishers: true
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false
@@ -148,7 +150,8 @@ func poolConfig(epc string) contract.Config {
 }
 
 // renderEngines answers vLLM's /v1/completions/render for a token-ID prompt: the rendered prompt
-// is the token IDs themselves.
+// is the token IDs themselves. A text prompt of decimal token IDs separated by spaces (refPool.text)
+// renders to those IDs.
 func renderEngines(r *http.Request) (*http.Response, error) {
 	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/v1/completions/render") {
 		return embedtest.Respond(r, http.StatusNotFound, "text/plain", "not served\n"), nil
@@ -165,10 +168,13 @@ func renderEngines(r *http.Request) (*http.Response, error) {
 	}
 	var single []uint32
 	var batch [][]uint32
+	var text string
 	switch {
 	case json.Unmarshal(req.Prompt, &single) == nil:
 		batch = [][]uint32{single}
 	case json.Unmarshal(req.Prompt, &batch) == nil:
+	case json.Unmarshal(req.Prompt, &text) == nil && decimalTokens(text) != nil:
+		batch = [][]uint32{decimalTokens(text)}
 	default:
 		return embedtest.Respond(r, http.StatusNotImplemented, "text/plain", "token-ID prompts only\n"), nil
 	}
@@ -285,4 +291,21 @@ func TestConformanceCatchesMisclassifiedUnavailable(t *testing.T) {
 	if !strings.Contains(err.Error(), "unavailable") {
 		t.Errorf("the suite failed, but not in its unavailable part: %v", err)
 	}
+}
+
+// decimalTokens is text's token IDs when text is decimal IDs separated by spaces, nil otherwise.
+func decimalTokens(text string) []uint32 {
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return nil
+	}
+	ids := make([]uint32, len(words))
+	for i, w := range words {
+		n, err := strconv.ParseUint(w, 10, 32)
+		if err != nil {
+			return nil
+		}
+		ids[i] = uint32(n)
+	}
+	return ids
 }

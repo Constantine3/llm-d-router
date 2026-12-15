@@ -408,11 +408,17 @@ type ApproxPrefixIndex struct {
 	// match info from the default producer and no plugin bears that producer's name.
 	Implicit bool
 	// FollowsEndpoint reports that the index sizes itself from what endpoints publish (llm-d's
-	// autoTune): its entries for an endpoint are that endpoint's KV-cache block count, and its block
-	// is the prefix-match unit or cache block size of the request's first candidate endpoint, so one
-	// size for a pool of one engine type. EntriesPerEndpoint and BlockTokens apply when the endpoint
-	// states no block count or block size, and always when FollowsEndpoint is false.
+	// autoTune): its entries for an endpoint are the larger of the capacity tiers it follows, in
+	// entries of the index's block (at least 1): the HBM tier, the endpoint's KV-cache block count
+	// times its cache block size in tokens, and the offload tier, the endpoint's KV-cache token
+	// capacity with offloading. Its block is the prefix-match unit or cache block size of the
+	// request's first candidate endpoint, so one size for a pool of one engine type.
+	// EntriesPerEndpoint and BlockTokens apply when the endpoint states none of the followed
+	// capacities or no block size, and always when FollowsEndpoint is false.
 	FollowsEndpoint bool
+	// FollowsHBM and FollowsOffload report which capacity tiers a FollowsEndpoint index sizes from
+	// (llm-d's capacityTiers; both when it names none). Both are false when FollowsEndpoint is.
+	FollowsHBM, FollowsOffload bool
 	// EntriesPerEndpoint is the entries the index keeps for one endpoint.
 	EntriesPerEndpoint int
 	// BlockTokens is the tokens one entry covers, at least MinBlockTokens.
@@ -535,8 +541,9 @@ type Decision struct {
 	// Encoders encode its media, in the router's order; empty when none.
 	Encoders []string
 	// KVSource is the endpoint the router names as the source of the request's KV cache (the
-	// x-llm-d-kv-cache-source-host-port header p2p-source-producer sets), as "host:port"; "" when
-	// it names none. The serving endpoint's sidecar decides whether to pull from it.
+	// x-llm-d-kv-cache-source-host-port header p2p-source-producer sets), as "host:port", where
+	// port is the endpoint's KV-transfer (P2P connector) port, not its serving port; "" when it
+	// names none. The serving endpoint's sidecar decides whether to pull from it.
 	KVSource string
 	// Scores are the final scores of the endpoints the router scored, by address.
 	Scores map[string]float64

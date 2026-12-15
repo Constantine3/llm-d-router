@@ -18,6 +18,8 @@ package metrics
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,32 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
-
-// newHistogram returns a bare histogram to observe into, so these tests assert
-// exemplar behavior without depending on the registered metric's labels.
-func newHistogram() prometheus.Histogram {
-	return prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:    "test_exemplar_histogram",
-		Buckets: []float64{0.1, 1, 10},
-	})
-}
-
-// collectExemplars returns the exemplar attached to each bucket that carries one.
-func collectExemplars(t *testing.T, h prometheus.Histogram) []*dto.Exemplar {
-	t.Helper()
-	var m dto.Metric
-	require.NoError(t, h.(prometheus.Metric).Write(&m))
-	require.NotNil(t, m.Histogram)
-
-	var found []*dto.Exemplar
-	for _, bucket := range m.Histogram.Bucket {
-		if bucket.Exemplar != nil {
-			found = append(found, bucket.Exemplar)
-		}
-	}
-	return found
-}
 
 func ctxWithSpan(t *testing.T, sampled bool) context.Context {
 	t.Helper()
@@ -89,70 +69,6 @@ func exemplarLabels(e *dto.Exemplar) map[string]string {
 	return labels
 }
 
-func TestObserveWithTraceExemplar_RecordingSpanAttachesBothIDs(t *testing.T) {
-	h := newHistogram()
-
-	ctx, span := ctxWithRecordingSpan(t)
-	defer span.End()
-	observeWithTraceExemplar(ctx, h, 0.5)
-
-	exemplars := collectExemplars(t, h)
-	require.Len(t, exemplars, 1, "a sampled span should attach exactly one exemplar")
-
-	sc := span.SpanContext()
-	labels := exemplarLabels(exemplars[0])
-	require.Equal(t, map[string]string{
-		exemplarTraceIDLabel: sc.TraceID().String(),
-		exemplarSpanIDLabel:  sc.SpanID().String(),
-	}, labels)
-
-	// OpenMetrics caps an exemplar's whole label set at 128 runes; exceeding it
-	// makes client_golang reject the observation at runtime.
-	runes := 0
-	for name, value := range labels {
-		runes += len([]rune(name)) + len([]rune(value))
-	}
-	require.LessOrEqual(t, runes, prometheus.ExemplarMaxRunes)
-	require.InDelta(t, 0.5, exemplars[0].GetValue(), 1e-9)
-}
-
-// TestObserveWithTraceExemplar_PropagatedSpanAttachesTraceIDOnly covers EPP
-// tracing off with the caller's trace sampled: only trace_id is attached, since
-// the span belongs to the caller.
-func TestObserveWithTraceExemplar_PropagatedSpanAttachesTraceIDOnly(t *testing.T) {
-	h := newHistogram()
-
-	observeWithTraceExemplar(ctxWithSpan(t, true), h, 0.5)
-
-	exemplars := collectExemplars(t, h)
-	require.Len(t, exemplars, 1, "a sampled trace still links, even without an EPP span")
-	require.Equal(t, map[string]string{
-		exemplarTraceIDLabel: "4bf92f3577b34da6a3ce929d0e0e4736",
-	}, exemplarLabels(exemplars[0]), "the span ID would name a span the EPP never created")
-}
-
-func TestObserveWithTraceExemplar_UnsampledSpanAttachesNothing(t *testing.T) {
-	h := newHistogram()
-
-	// The span carries a valid trace ID, but no trace was exported for it, so an
-	// exemplar would link a dashboard to a trace that does not exist.
-	observeWithTraceExemplar(ctxWithSpan(t, false), h, 0.5)
-
-	require.Empty(t, collectExemplars(t, h), "an unsampled span must not attach an exemplar")
-}
-
-func TestObserveWithTraceExemplar_NoSpanStillObserves(t *testing.T) {
-	h := newHistogram()
-
-	observeWithTraceExemplar(context.Background(), h, 0.5)
-
-	require.Empty(t, collectExemplars(t, h), "no span means no exemplar")
-
-	var m dto.Metric
-	require.NoError(t, h.(prometheus.Metric).Write(&m))
-	require.Equal(t, uint64(1), m.Histogram.GetSampleCount(), "the observation itself must still be recorded")
-}
-
 // latencyRecorder records one observation through a latency recorder and names
 // the series it lands on.
 type latencyRecorder struct {
@@ -170,34 +86,34 @@ func latencyRecorders() []latencyRecorder {
 		{
 			name: "ttft",
 			record: func(ctx context.Context) {
-				RecordRequestTTFT(ctx, "m", "t", "f", "1", true, received, firstToken)
+				RecordRequestTTFT(ctx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", true, received, firstToken)
 			},
 			vec:    llmdRequestTTFT,
-			labels: []string{"m", "t", "f", "1", "true"},
+			labels: []string{"m", "t", "f", "1", reqcommon.APITypeMessages.String(), "true"},
 		},
 		{
 			name: "tpot",
 			record: func(ctx context.Context) {
-				RecordRequestTPOT(ctx, "m", "t", "f", "1", true, received, firstToken, complete, 5)
+				RecordRequestTPOT(ctx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", true, received, firstToken, complete, 5)
 			},
 			vec:    llmdRequestTPOT,
-			labels: []string{"m", "t", "f", "1"},
+			labels: []string{"m", "t", "f", "1", reqcommon.APITypeMessages.String()},
 		},
 		{
 			name: "itl",
 			record: func(ctx context.Context) {
-				RecordInterTokenLatency(ctx, "m", "t", "f", "1", 0.02)
+				RecordInterTokenLatency(ctx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", 0.02)
 			},
 			vec:    llmdInterTokenLatency,
-			labels: []string{"m", "t", "f", "1"},
+			labels: []string{"m", "t", "f", "1", reqcommon.APITypeMessages.String()},
 		},
 		{
 			name: "ntpot",
 			record: func(ctx context.Context) {
-				RecordNormalizedTimePerOutputToken(ctx, "m", "t", "f", "1", received, complete, 5)
+				RecordNormalizedTimePerOutputToken(ctx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", received, complete, 5)
 			},
 			vec:    llmdNormalizedTimePerOutputToken,
-			labels: []string{"m", "t", "f", "1"},
+			labels: []string{"m", "t", "f", "1", reqcommon.APITypeMessages.String()},
 		},
 		{
 			name: "scheduler",
@@ -240,7 +156,7 @@ func TestLatencyRecordersAttachTraceExemplars(t *testing.T) {
 			require.NoError(t, err)
 			exemplars := bucketExemplars(h)
 			require.Len(t, exemplars, 1)
-			require.Equal(t, span.SpanContext().TraceID().String(), exemplarLabels(exemplars[0])[exemplarTraceIDLabel])
+			require.Equal(t, span.SpanContext().TraceID().String(), exemplarLabels(exemplars[0])[metricsutil.ExemplarTraceIDLabel])
 		})
 
 		t.Run(r.name+"/unsampled", func(t *testing.T) {
@@ -253,6 +169,42 @@ func TestLatencyRecordersAttachTraceExemplars(t *testing.T) {
 			require.Equal(t, uint64(1), h.GetSampleCount())
 		})
 	}
+}
+
+// errorCounter returns the request_error_total series RecordRequestErrCounter
+// writes for the arguments used below.
+func errorCounter(t *testing.T) *dto.Counter {
+	t.Helper()
+	m, err := llmdRequestErrCounter.GetMetricWithLabelValues("m", "t", "f", "1", reqcommon.APITypeMessages.String(), "502")
+	require.NoError(t, err)
+	var metric dto.Metric
+	require.NoError(t, m.Write(&metric))
+	return metric.GetCounter()
+}
+
+func TestRequestErrCounterAttachesTraceExemplar(t *testing.T) {
+	t.Run("sampled", func(t *testing.T) {
+		Reset()
+		ctx, span := ctxWithRecordingSpan(t)
+		defer span.End()
+		RecordRequestErrCounter(ctx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", "502")
+
+		counter := errorCounter(t)
+		require.InDelta(t, 1, counter.GetValue(), 1e-9)
+		require.NotNil(t, counter.GetExemplar(), "an error on a sampled request must link to its trace")
+		labels := exemplarLabels(counter.GetExemplar())
+		require.Equal(t, span.SpanContext().TraceID().String(), labels[metricsutil.ExemplarTraceIDLabel])
+		require.Equal(t, span.SpanContext().SpanID().String(), labels[metricsutil.ExemplarSpanIDLabel])
+	})
+
+	t.Run("unsampled", func(t *testing.T) {
+		Reset()
+		RecordRequestErrCounter(ctxWithSpan(t, false), "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", "502")
+
+		counter := errorCounter(t)
+		require.Nil(t, counter.GetExemplar())
+		require.InDelta(t, 1, counter.GetValue(), 1e-9, "the error must still be counted")
+	})
 }
 
 // BenchmarkRecordInterTokenLatency measures the exemplar cost on the ITL path,
@@ -280,8 +232,165 @@ func BenchmarkRecordInterTokenLatency(b *testing.B) {
 			Reset()
 			b.ReportAllocs()
 			for b.Loop() {
-				RecordInterTokenLatency(bc.ctx, "m", "t", "f", "1", 0.02)
+				RecordInterTokenLatency(bc.ctx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", 0.02)
 			}
 		})
 	}
+
+	b.Run("parallel_unsampled", func(b *testing.B) {
+		Reset()
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				RecordInterTokenLatency(unsampledCtx, "m", "t", reqcommon.APITypeMessages.Surface(), "f", "1", 0.02)
+			}
+		})
+	})
+
+	b.Run("parallel_multi_series", func(b *testing.B) {
+		Reset()
+		const seriesCount = 16
+		models := make([]string, seriesCount)
+		tenants := make([]string, seriesCount)
+		for i := range seriesCount {
+			models[i] = fmt.Sprintf("model-%d", i)
+			tenants[i] = fmt.Sprintf("tenant-%d", i)
+		}
+		var workerID atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := int(workerID.Add(1)-1) % seriesCount
+			model := models[idx]
+			tenant := tenants[idx]
+			for pb.Next() {
+				RecordInterTokenLatency(unsampledCtx, model, model, reqcommon.APITypeMessages.Surface(), tenant, "1", 0.02)
+			}
+		})
+	})
+}
+
+func TestObserveInterTokenLatencyAttachesTraceExemplars(t *testing.T) {
+	t.Cleanup(Reset)
+
+	t.Run("recording_span", func(t *testing.T) {
+		Reset()
+		ctx, span := ctxWithRecordingSpan(t)
+		defer span.End()
+
+		obs := InterTokenLatencyObserver("m", "t", reqcommon.APITypeMessages.Surface(), "f", "1")
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.02))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m", "t", "f", "1", reqcommon.APITypeMessages.String())
+		require.NoError(t, err)
+		exemplars := bucketExemplars(h)
+		require.Len(t, exemplars, 1)
+		labels := exemplarLabels(exemplars[0])
+		require.Equal(t, span.SpanContext().TraceID().String(), labels[metricsutil.ExemplarTraceIDLabel])
+		require.Equal(t, span.SpanContext().SpanID().String(), labels[metricsutil.ExemplarSpanIDLabel])
+	})
+
+	t.Run("propagated_sampled_span", func(t *testing.T) {
+		Reset()
+		ctx := ctxWithSpan(t, true)
+
+		obs := InterTokenLatencyObserver("m", "t", reqcommon.APITypeMessages.Surface(), "f", "1")
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.02))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m", "t", "f", "1", reqcommon.APITypeMessages.String())
+		require.NoError(t, err)
+		exemplars := bucketExemplars(h)
+		require.Len(t, exemplars, 1)
+		labels := exemplarLabels(exemplars[0])
+		require.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", labels[metricsutil.ExemplarTraceIDLabel])
+		_, hasSpanID := labels[metricsutil.ExemplarSpanIDLabel]
+		require.False(t, hasSpanID)
+	})
+
+	t.Run("unsampled_span", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m", "t", reqcommon.APITypeMessages.Surface(), "f", "1")
+		require.True(t, ObserveInterTokenLatency(ctxWithSpan(t, false), obs, 0.02))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m", "t", "f", "1", reqcommon.APITypeMessages.String())
+		require.NoError(t, err)
+		require.Empty(t, bucketExemplars(h))
+		require.Equal(t, uint64(1), h.GetSampleCount())
+	})
+
+	t.Run("no_span", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m", "t", reqcommon.APITypeMessages.Surface(), "f", "1")
+		require.True(t, ObserveInterTokenLatency(t.Context(), obs, 0.02))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m", "t", "f", "1", reqcommon.APITypeMessages.String())
+		require.NoError(t, err)
+		require.Empty(t, bucketExemplars(h))
+		require.Equal(t, uint64(1), h.GetSampleCount())
+	})
+}
+
+// BenchmarkObserveInterTokenLatency measures per-chunk ITL observation using an
+// observer resolved once per request.
+func BenchmarkObserveInterTokenLatency(b *testing.B) {
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	b.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	sampledCtx, span := tp.Tracer("exemplar-bench").Start(context.Background(), "request")
+	defer span.End()
+
+	unsampledCtx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	}))
+
+	for _, bc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"no-span", context.Background()},
+		{"unsampled", unsampledCtx},
+		{"sampled", sampledCtx},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			Reset()
+			obs := InterTokenLatencyObserver("m", "t", reqcommon.APITypeMessages.Surface(), "f", "1")
+			b.ReportAllocs()
+			for b.Loop() {
+				ObserveInterTokenLatency(bc.ctx, obs, 0.02)
+			}
+		})
+	}
+
+	b.Run("parallel_unsampled", func(b *testing.B) {
+		Reset()
+		obs := InterTokenLatencyObserver("m", "t", reqcommon.APITypeMessages.Surface(), "f", "1")
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				ObserveInterTokenLatency(unsampledCtx, obs, 0.02)
+			}
+		})
+	})
+
+	b.Run("parallel_multi_series", func(b *testing.B) {
+		Reset()
+		const seriesCount = 16
+		observers := make([]prometheus.Observer, seriesCount)
+		for i := range seriesCount {
+			m := fmt.Sprintf("model-%d", i)
+			tName := fmt.Sprintf("tenant-%d", i)
+			observers[i] = InterTokenLatencyObserver(m, m, reqcommon.APITypeMessages.Surface(), tName, "1")
+		}
+		var workerID atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			obs := observers[int(workerID.Add(1)-1)%seriesCount]
+			for pb.Next() {
+				ObserveInterTokenLatency(unsampledCtx, obs, 0.02)
+			}
+		})
+	})
 }

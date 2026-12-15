@@ -70,7 +70,7 @@ var excluded = []string{
 	"pkg/epp/framework/plugins/datalayer/source/mocks/",
 	"pkg/epp/framework/interface/flowcontrol/mocks/",
 	"pkg/epp/datalayer/mocks/",
-	"pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/tests/",
+	"pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/tests/",
 }
 
 const (
@@ -305,7 +305,7 @@ func scanFile(pkg *packages.Package, f *ast.File, rel string, src []byte, uses m
 
 var pkgFuncs = map[string]map[string]bool{
 	"time":                              {"Now": true, "Since": true, "Until": true, "NewTicker": true, "NewTimer": true, "AfterFunc": true, "After": true, "Tick": true, "Sleep": true},
-	"context":                           {"WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
+	"context":                           {"AfterFunc": true, "WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
 	"github.com/google/uuid":            {"New": true, "NewString": true, "NewRandom": true},
 	"net/http":                          {"Get": true, "Post": true, "Head": true, "PostForm": true},
 	"github.com/jellydator/ttlcache/v3": {"New": true},
@@ -527,7 +527,7 @@ func writeBaseline(uses map[use]int) {
 #   - it cannot affect a routing decision in an embedded router (a latency metric, a log rate
 #     limit, a debug dump, an order-insensitive map walk), or
 #   - it runs only in a plugin or path the embedder refuses: the BLIS simulator rejects
-#     unsupported plugins at startup (sim/llmd/support.go), so their code never runs hosted.
+#     unsupported plugins at startup (pkg/embed/support.go), so their code never runs hosted.
 # It is NOT a claim that every entry is harmless in every embedding; a new embedder that admits
 # one of these plugins must convert its entries to hosting.Runtime first.
 #

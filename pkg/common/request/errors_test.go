@@ -61,6 +61,28 @@ func TestAnthropicErrorType(t *testing.T) {
 	}
 }
 
+func TestAnthropicErrorStatus(t *testing.T) {
+	for errType, want := range map[string]int{
+		"invalid_request_error": http.StatusBadRequest,
+		"authentication_error":  http.StatusUnauthorized,
+		"permission_error":      http.StatusForbidden,
+		"not_found_error":       http.StatusNotFound,
+		"request_too_large":     http.StatusRequestEntityTooLarge,
+		"rate_limit_error":      http.StatusTooManyRequests,
+		"overloaded_error":      http.StatusServiceUnavailable,
+		"api_error":             http.StatusInternalServerError,
+		"some_new_error":        http.StatusInternalServerError,
+	} {
+		assert.Equal(t, want, AnthropicErrorStatus(errType), "type %q", errType)
+	}
+	// Every error type AnthropicErrorType returns maps back to a status of the same
+	// type, so a type added there without a status in anthropicErrorStatuses fails.
+	for status := http.StatusBadRequest; status <= 599; status++ {
+		errType := AnthropicErrorType(status)
+		assert.Equal(t, errType, AnthropicErrorType(AnthropicErrorStatus(errType)), "status %d", status)
+	}
+}
+
 func TestWriteAPIError(t *testing.T) {
 	const msg = `body <too> large & rejected`
 	for _, tc := range []struct {
@@ -81,6 +103,30 @@ func TestWriteAPIError(t *testing.T) {
 			assert.Equal(t, ContentTypeOptionsNoSniff, rec.Header().Get(HeaderContentTypeOptions))
 			assert.JSONEq(t, tc.want, rec.Body.String())
 			assert.NotContains(t, rec.Body.String(), `\u003c`, "HTML characters must be written verbatim")
+		})
+	}
+}
+
+func TestAPIErrorMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"openai envelope", `{"error":{"message":"max_tokens must be at least 1, got 0.","type":"BadRequestError","param":null,"code":400}}`, "max_tokens must be at least 1, got 0."},
+		{"anthropic envelope", `{"type":"error","error":{"type":"invalid_request_error","message":"messages: field required"}}`, "messages: field required"},
+		{"flat vLLM error", `{"object":"error","message":"prompt is too long","type":"BadRequestError","param":null,"code":400}`, "prompt is too long"},
+		{"surrounding whitespace", " \n" + `{"error":{"message":"bad"}}` + "\n", "bad"},
+		{"empty message", `{"error":{"message":""}}`, ""},
+		{"non-string message", `{"error":{"message":{"detail":"x"}}}`, ""},
+		{"no message field", `{"detail":"Not Found"}`, ""},
+		{"flat message without error object marker", `{"message":"internal detail"}`, ""},
+		{"plain text", "bad tokens", ""},
+		{"truncated JSON", `{"error":{"message":"cut`, ""},
+		{"empty body", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, APIErrorMessage([]byte(tc.body)))
 		})
 	}
 }

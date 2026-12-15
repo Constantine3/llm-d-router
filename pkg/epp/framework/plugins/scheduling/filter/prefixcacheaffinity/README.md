@@ -61,10 +61,31 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
   `maxTTFTPenaltyMs`, break stickiness and keep all endpoints (0 = always stick). The
   per-endpoint TTFT is estimated from in-flight tokens as
   `inFlightTokens / peakPrefillThroughput * 1000` (ms) when `ttftSource` is
-  `prefillThroughput` (default), or comes from the latency predictor when `ttftSource`
-  is `latencyPredictor`
+  `prefillThroughput` (default); when `ttftEstimate` is `backlog` the numerator
+  is `inFlightTokens`, and when `ttftEstimate` is `full` it becomes
+  `inFlightTokens + uncachedRequestTokens`. With `full`, the estimate also adds
+  `queued / completionsPerSecond * 1000`, the time a new request waits to be admitted.
+  `queued` is the EPP's in-flight requests beyond `maxNumSeqs` (when `maxNumSeqs > 0`),
+  or, when KV cache usage is at or above `queueWaitKVCacheThreshold`, the model
+  server's `waitingQueueSize` if that is larger. `maxNumSeqs` must match the model
+  server's `--max-num-seqs`. The queued requests' own prefill follows their wait, so
+  their share of `inFlightTokens` is left out, taken as `queued` of the requests whose
+  tokens are still counted. `completionsPerSecond` counts requests routed by the EPP
+  that finished, failed or were cancelled on the endpoint, over the last 30 s, or over
+  the last 120 s when the 30 s window holds fewer than 5; a rate below one completion in
+  30 s is taken as one completion in 30 s. The KV-bound wait is approximate: it assumes that each completion
+  admits one waiting request, which holds for slots. Under KV pressure, freed blocks go
+  first to running requests' decode growth, shared prefix blocks stay referenced, a long
+  request at the front of the queue can need several completions, and preemptions put
+  running requests back in the queue, so the real wait is usually longer. At the start
+  of a burst, when few requests have completed, the rate lags and the queue wait can be
+  overestimated, even with the 120 s window. With the queue wait, `maxTTFTPenaltyMs` acts as a budget for
+  queueing on the sticky endpoint: its queue grows until its wait exceeds the other
+  endpoints' by about that much, then requests spill over. The TTFT comes from the latency predictor when
+  `ttftSource` is `latencyPredictor`
 - If either the sticky or non-sticky set has no endpoint with the TTFT source attribute
-  (`LatencyPredictionInfo` or `InFlightLoad`), the TTFT load gate is skipped and all
+  (`LatencyPredictionInfo` or `InFlightLoad`, plus `UncachedRequestTokens` when
+  `ttftEstimate` is `full`), the TTFT load gate is skipped and all
   endpoints are kept; the `missing_signal` outcome is recorded. If no endpoints have
   `PrefixCacheMatchInfo`, all prefix scores default to 0 and no endpoints pass the affinity
   threshold, so all are kept (no-op)
@@ -118,6 +139,10 @@ documents the strategy and its calibration.
 | `maxTTFTPenaltyMs` | `float64` | No | `18000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
+| `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
+| `ttftEstimate` | `string` | No | `backlog` | TTFT estimation method with `prefillThroughput` source: `backlog` or `full` |
+| `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |
+| `queueWaitKVCacheThreshold` | `float64` | No | `0.95` | KV cache usage in [0, 1] at or above which waiting requests wait for KV cache; with `ttftEstimate: full`, a value > 0 adds their wait to the estimate |
 
 The `peakPrefillThroughput` default of `15928` tokens/sec is calibrated for Qwen 32B on
 2x H100 80GB (TP=2) with vLLM 0.19, measured as the prefill throughput of a single
@@ -125,11 +150,21 @@ unloaded chunk of `max_num_batched_tokens` (8192) tokens. It is hardware-, model
 serving-stack-specific; retune it for a different deployment, or set `ttftSource`
 to `latencyPredictor` to source TTFT from the latency predictor instead.
 
+With `ttftEstimate: backlog`, the TTFT estimate omits the request's own prefill, so
+`maxTTFTPenaltyMs` has to account for the extra prefill the request would run on a
+non-sticky endpoint. With `ttftEstimate: full`, each endpoint's estimate adds the
+request's uncached tokens on that endpoint, so the non-sticky endpoint's estimate already
+contains that extra prefill. A `backlog`-tuned `maxTTFTPenaltyMs` under `full` might break
+stickiness later than intended. With `full`, set `maxTTFTPenaltyMs` lower than a
+`backlog`-tuned value.
+
 ## Dependencies
 
 - Reads `PrefixCacheMatchInfo` from endpoint attributes (from `prefix-cache-scorer`)
-- Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput` (from `in-flight-load-producer`)
+- Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput`, and with `ttftEstimate: full` the endpoint's `WaitingQueueSize` and `KVCacheUsagePercent` metrics (from `in-flight-load-producer` and the metrics extractor)
+- Reads `UncachedRequestTokens` for the TTFT load gate when `ttftEstimate` is `full` (from `in-flight-load-producer`)
 - Reads `LatencyPredictionInfo` for the TTFT load gate when `ttftSource` is `latencyPredictor` (from `predicted-latency-producer`)
+- Reads `P2PSourceDecision` in `PreRequest` when `p2pSourceProducerName` is set (from `p2p-source-producer`; optional)
 
 **Configuration Example:**
 
@@ -147,3 +182,13 @@ schedulingProfiles:
     plugins:
       - pluginRef: prefix-affinity
 ```
+
+## Metrics
+
+- `llm_d_epp_prefix_cache_affinity_filter_decisions_total`: one count per `Filter` call, labelled
+  by `outcome`.
+- `llm_d_epp_prefix_cache_affinity_filter_p2p_decisions_total`: with `p2pSourceProducerName` set,
+  each filtered request's outcome paired with the `p2p-source-producer`'s decision.
+
+See [Prefix-cache affinity filter and P2P](../../../../../../../docs/metrics.md#prefix-cache-affinity-filter-and-p2p)
+for the paired counter's labels.

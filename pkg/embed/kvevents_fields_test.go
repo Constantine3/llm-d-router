@@ -100,10 +100,9 @@ func TestEventBatchRefusesASaltWithExtraKeys(t *testing.T) {
 	}
 }
 
-// TestEventBatchReadsTheLoRANameByEngine: llm-d's vLLM adapter reads lora_name, and the pool takes
-// it as the model of the blocks; its SGLang adapter reads lora_id only. A name is carried for
-// vLLM (named or unset) and dropped for SGLang, with or without a lora_id; the id is carried for
-// both.
+// TestEventBatchReadsTheLoRANameByEngine: llm-d's vLLM and SGLang adapters both read lora_name,
+// and the pool takes it as the model of the blocks. A name is carried for every engine (vLLM named
+// or unset, and SGLang), with or without a lora_id; the id is carried for both.
 func TestEventBatchReadsTheLoRANameByEngine(t *testing.T) {
 	id, g := 7, 0
 	for _, tc := range []struct {
@@ -115,8 +114,8 @@ func TestEventBatchReadsTheLoRANameByEngine(t *testing.T) {
 		{contract.EngineVLLM, contract.BlockStored{LoRAID: &id, LoRAName: "ad"}, true},
 		{contract.EngineVLLM, contract.BlockStored{LoRAName: "ad"}, true},
 		{contract.EngineVLLM, contract.BlockStored{LoRAID: &id, LoRAName: "ad", GroupIdx: &g}, true},
-		{contract.EngineSGLang, contract.BlockStored{LoRAID: &id, LoRAName: "ad"}, false},
-		{contract.EngineSGLang, contract.BlockStored{LoRAName: "ad"}, false},
+		{contract.EngineSGLang, contract.BlockStored{LoRAID: &id, LoRAName: "ad"}, true},
+		{contract.EngineSGLang, contract.BlockStored{LoRAName: "ad"}, true},
 		{contract.EngineSGLang, contract.BlockStored{LoRAID: &id}, false},
 	} {
 		tc.ev.Hashes, tc.ev.BlockSize = []uint64{1}, 16
