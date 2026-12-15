@@ -18,6 +18,7 @@ package embed
 
 import (
 	"errors"
+	"fmt"
 	"go/constant"
 	"go/types"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	contract "github.com/llm-d/llm-d-router/blisembed"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 )
 
 // TestClassify_AllowList: each router outcome maps to exactly one RejectKind, and anything else
@@ -37,6 +39,10 @@ func TestClassify_AllowList(t *testing.T) {
 	dropped := func(code string, r errcommon.RequestDroppedReason) error {
 		return errcommon.Error{Code: code, Msg: "m", Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(r)}}
 	}
+	saturated := func(msg string) error {
+		return errcommon.Error{Code: errcommon.ResourceExhausted, Msg: msg,
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)}}
+	}
 	cases := []struct {
 		name string
 		err  error
@@ -44,7 +50,11 @@ func TestClassify_AllowList(t *testing.T) {
 	}{
 		{"no endpoints", dropped(errcommon.ServiceUnavailable, errcommon.RequestDroppedReasonNoEndpoints), contract.NoEndpoints},
 		{"ttl expired", dropped(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonTTLExpired), contract.TTLExpired},
-		{"queues at capacity", dropped(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonSaturated), contract.Saturated},
+		// v1.1.0 (#3517) sends rejected-saturated for flow control's full queue and for an admission
+		// shed alike; the queue's carries flow control's ErrQueueAtCapacity (admission.go).
+		{"queues at capacity", saturated(fmt.Errorf("%w: %w", fctypes.ErrRejected, fctypes.ErrQueueAtCapacity).Error()), contract.Saturated},
+		{"legacy shed, v1.1.0", saturated("system saturated, sheddable request dropped"), contract.Admission},
+		{"admitter plugin, v1.1.0", saturated("probabilistic-admitter: rejected"), contract.Admission},
 		{"client gave up", dropped(errcommon.ServiceUnavailable, errcommon.RequestDroppedReasonContextCancelled), contract.ContextCancelled},
 		{"flow at its own limit", dropped(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonFlowLimit), contract.Saturated},
 		{"team over quota", dropped(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonOverQuota), contract.Admission},

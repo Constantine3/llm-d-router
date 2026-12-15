@@ -32,6 +32,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -180,7 +181,15 @@ func classify(err error) (contract.RejectKind, string) {
 			return contract.NoEndpoints, e.Msg
 		case errcommon.RequestDroppedReasonTTLExpired:
 			return contract.TTLExpired, e.Msg
-		case errcommon.RequestDroppedReasonSaturated, errcommon.RequestDroppedReasonFlowLimit:
+		case errcommon.RequestDroppedReasonSaturated:
+			// An admission shed (the legacy controller, an admitter plugin) sends this reason too
+			// since v1.1.0 (#3517); flow control's full queue is the one that carries
+			// ErrQueueAtCapacity (requestcontrol/admission.go).
+			if strings.Contains(e.Msg, fctypes.ErrQueueAtCapacity.Error()) {
+				return contract.Saturated, e.Msg
+			}
+			return contract.Admission, e.Msg
+		case errcommon.RequestDroppedReasonFlowLimit:
 			return contract.Saturated, e.Msg
 		case errcommon.RequestDroppedReasonOverQuota, errcommon.RequestDroppedReasonSizeLimit:
 			return contract.Admission, e.Msg
