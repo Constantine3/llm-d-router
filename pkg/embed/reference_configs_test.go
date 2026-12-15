@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,10 @@ type refPool struct {
 	r     contract.Router
 	n     int
 	model string // the request's model; "m" when empty
+	// text sends the prompt as text, its token IDs in decimal separated by spaces, which
+	// renderEngines renders back to the IDs. v1.1.0's token-producer does not render a
+	// token-ID completions prompt (tokenizer clientPromptTokenIDs).
+	text bool
 }
 
 // newRefPool starts a router with the configuration cfg (the router's built-in default when
@@ -117,7 +122,16 @@ func (p *refPool) tryRoute(prompt []int, hold bool) (contract.Decision, contract
 	if p.model != "" {
 		model = p.model
 	}
-	body, _ := json.Marshal(map[string]any{"model": model, "prompt": prompt, "max_tokens": 4})
+	var body []byte
+	if p.text {
+		words := make([]string, len(prompt))
+		for i, tok := range prompt {
+			words[i] = strconv.Itoa(tok)
+		}
+		body, _ = json.Marshal(map[string]any{"model": model, "prompt": strings.Join(words, " "), "max_tokens": 4})
+	} else {
+		body, _ = json.Marshal(map[string]any{"model": model, "prompt": prompt, "max_tokens": 4})
+	}
 	var d contract.Decision
 	var fl contract.Flight
 	var rej *contract.Rejection
