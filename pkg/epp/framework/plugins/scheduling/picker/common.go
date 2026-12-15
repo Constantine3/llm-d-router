@@ -47,13 +47,12 @@ type PickerParameters struct {
 // maxTieCounters caps the per-pool state as pods come and go.
 const maxTieCounters = 1024
 
-// TODO(v1.1.0-hosting): lockedRand.rand as an interface fed by the runtime, and RandFor(ctx)
-// returning a per-runtime source from rt.Rand("picker") (v1.0.0-blis.7
-// pkg/epp/framework/plugins/scheduling/picker/common.go:27,33,49-53,94-105). v1.1.0 added per-pool
-// counters (NextCounter(poolKey)).
 type lockedRand struct {
-	mu       sync.Mutex
-	rand     *rand.Rand
+	mu   sync.Mutex
+	rand interface { // a hosted runtime's stream, see RandFor
+		Float64() float64
+		Shuffle(n int, swap func(i, j int))
+	}
 	counters map[uint64]int // round-robin position per candidate pool
 }
 

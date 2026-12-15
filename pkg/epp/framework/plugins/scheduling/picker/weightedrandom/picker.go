@@ -193,10 +193,7 @@ func (p *WeightedRandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwks
 	// A-Res algorithm: keyᵢ = Uᵢ^(1/wᵢ), sorted on the order-preserving transform
 	// log(wᵢ) - log(-log(Uᵢ)). Uᵢ^(1/wᵢ) underflows to 0 when wᵢ is small, and tied keys would
 	// fall back to input order.
-	// TODO(v1.1.0-hosting): draw from picker.RandFor(ctx) (v1.0.0-blis.7
-	// pkg/epp/framework/plugins/scheduling/picker/weightedrandom/picker.go:139); v1.1.0 added p.rng
-	// and temperature.
-	nextFloat64 := picker.PickerRand.Float64
+	nextFloat64 := picker.RandFor(ctx).Float64
 	if p.rng != nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
