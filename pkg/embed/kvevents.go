@@ -20,12 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 
 	contract "github.com/llm-d/llm-d-router/blisembed"
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
@@ -57,12 +60,16 @@ func (r *Router) WantsKVEvents() bool { return len(r.kvIngest) > 0 }
 // IngestKVEvents implements embed.Router: the batch is delivered to every
 // precise-prefix-cache-producer, in name order. The first error stops the delivery.
 func (r *Router) IngestKVEvents(_ context.Context, endpoint, model string, b contract.KVBatch) error {
+	pod, err := podIdentifier(endpoint)
+	if err != nil {
+		return err
+	}
 	batch, err := eventBatch(b)
 	if err != nil {
 		return err
 	}
 	for _, p := range r.kvIngest {
-		if err := p.HostedIngest(r.ctx, endpoint, model, batch); err != nil {
+		if err := p.HostedIngest(r.ctx, pod, model, batch); err != nil {
 			return err
 		}
 	}
@@ -71,8 +78,12 @@ func (r *Router) IngestKVEvents(_ context.Context, endpoint, model string, b con
 
 // ClearKVEvents implements embed.Router.
 func (r *Router) ClearKVEvents(_ context.Context, endpoint string) error {
+	pod, err := podIdentifier(endpoint)
+	if err != nil {
+		return err
+	}
 	for _, p := range r.kvIngest {
-		if err := p.HostedClearPod(r.ctx, endpoint); err != nil {
+		if err := p.HostedClearPod(r.ctx, pod); err != nil {
 			return err
 		}
 	}
@@ -85,10 +96,27 @@ func (r *Router) KVBlocks(endpoint, tier string) (map[uint64]bool, error) {
 	if len(r.kvIngest) == 0 {
 		return nil, errors.New("the router configuration has no precise-prefix-cache-producer")
 	}
-	if tier == "" {
-		return r.kvIngest[0].HostedPodBlocks(endpoint)
+	pod, err := podIdentifier(endpoint)
+	if err != nil {
+		return nil, err
 	}
-	return r.kvIngest[0].HostedPodTierBlocks(endpoint, tier)
+	if tier == "" {
+		return r.kvIngest[0].HostedPodBlocks(pod)
+	}
+	return r.kvIngest[0].HostedPodTierBlocks(pod, tier)
+}
+
+// podIdentifier is the key the producer's index stores the blocks of the endpoint at address
+// endpoint (Endpoint.Address, "host:port") under, and its lookups use: srckvevents.PodIdentifier
+// of the endpoint's metadata. The address there is unbracketed, so an IPv6 endpoint's differs
+// from Endpoint.Address. A hosted pod carries no data-parallel annotation (SetEndpoint), so the
+// datastore gives it one rank per port and RankByHeader false (datastore.podRanks).
+func podIdentifier(endpoint string) (string, error) {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return "", fmt.Errorf("KV events for endpoint %q: want the endpoint's host:port: %w", endpoint, err)
+	}
+	return srckvevents.PodIdentifier(&fwkdl.EndpointMetadata{Address: host, Port: port}), nil
 }
 
 // eventBatch is b in vLLM's event-batch form, each event as llm-d's own engine adapter for the
