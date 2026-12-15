@@ -30,10 +30,13 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
+	testclock "k8s.io/utils/clock/testing"
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 )
@@ -188,4 +191,22 @@ func TestProcessAllQueues_HostedRunsInlineInIterationOrder(t *testing.T) {
 	})
 	assert.False(t, offCaller, "a hosted processor must not start cleanup workers")
 	assert.True(t, slices.Equal(want, got), "queues in iteration order: want %v, got %v", want, got)
+}
+
+// clockRuntime is a hosted runtime whose clock is a fake clock.
+type clockRuntime struct {
+	hosting.Runtime
+	clk *testclock.FakeClock
+}
+
+func (r clockRuntime) Clock() clock.WithTicker { return r.clk }
+
+// TestNewItem_DefaultsToTheRuntimeClock: an item built without a clock measures its queue time on
+// the runtime clock of its context.
+func TestNewItem_DefaultsToTheRuntimeClock(t *testing.T) {
+	t.Parallel()
+	rt := clockRuntime{Runtime: hosting.Real, clk: testclock.NewFakeClock(time.Unix(1000, 0))}
+	req := fwkfcmocks.NewMockFlowControlRequest(100, "req-1", flowcontrol.FlowKey{})
+	item := NewItem(hosting.Into(context.Background(), rt), req, time.Minute, rt.clk.Now(), nil, logr.Discard())
+	assert.Same(t, rt.clk, item.clock, "a nil clk must default to the runtime clock")
 }

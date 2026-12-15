@@ -340,7 +340,7 @@ func ReferencesFile(v any) bool {
 				return true
 			}
 		}
-		for _, nested := range t {
+		for _, nested := range t { //blis:wallclock-ok an existence test
 			if ReferencesFile(nested) {
 				return true
 			}

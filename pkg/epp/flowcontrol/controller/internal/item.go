@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -93,7 +94,7 @@ type FlowItem struct {
 var _ flowcontrol.QueueItemAccessor = &FlowItem{}
 
 // NewItem allocates and initializes a new FlowItem for a request lifecycle. It extracts the trace span and retains any
-// request body budget reservation from ctx. A nil clk defaults to the real clock.
+// request body budget reservation from ctx. A nil clk defaults to the runtime clock of ctx.
 func NewItem(
 	ctx context.Context,
 	req flowcontrol.FlowControlRequest,
@@ -103,7 +104,7 @@ func NewItem(
 	logger logr.Logger,
 ) *FlowItem {
 	if clk == nil {
-		clk = clock.RealClock{}
+		clk = hosting.From(ctx).Clock()
 	}
 	return &FlowItem{
 		enqueueTime:        enqueueTime,

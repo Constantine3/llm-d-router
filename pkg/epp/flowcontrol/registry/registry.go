@@ -498,7 +498,7 @@ func (fr *FlowRegistry) gcFlows() {
 		// per-flow metric vectors grow monotonically with every fairness ID ever observed. Done after
 		// cleanupFlowResources, on a separate goroutine: DeletePartialMatch scans whole metric vectors,
 		// which must not run under the registry write lock or on the Processor loop that runs GC.
-		go func() {
+		go func() { //blis:wallclock-ok prunes metric series only; no decision reads them
 			defer utilruntime.HandleCrashWithLogger(fr.logger)
 			for _, key := range keysToClean {
 				metrics.DeleteFlowControlFlowSeries(key.ID, strconv.Itoa(key.Priority))
