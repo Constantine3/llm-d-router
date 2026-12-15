@@ -89,7 +89,7 @@ func (c *Screener) hasRoom(ctx context.Context, request *fwksched.InferenceReque
 func drawWithin(shares map[string]float64, revision string, draw float64, hosted bool) float64 {
 	revisions := make([]string, 0, len(shares))
 	total := 0.0
-	for r, share := range shares {
+	for r, share := range shares { //blis:wallclock-ok revisions are sorted below; hosted, sortedTotal replaces this sum
 		revisions = append(revisions, r)
 		total += share
 	}
