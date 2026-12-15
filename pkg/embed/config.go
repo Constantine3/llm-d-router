@@ -17,6 +17,7 @@ limitations under the License.
 package embed
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,9 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	sessionidconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionid/constants"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity"
 	filtersessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	scoresessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
@@ -408,32 +411,57 @@ func hostingRefusal(doc configDoc) error {
 	for _, p := range doc.plugins {
 		switch p.Type {
 		case "token-producer":
-			v, _ := p.Parameters["vllm"].(map[string]any)
-			d, _ := v["endpointDiscovery"].(map[string]any)
-			if enabled(d["discoverModelLimits"]) {
+			// The plugin's config type is unexported; this mirrors its fields and json tags, so
+			// encoding/json matches the keys as the plugin's own decode does.
+			var cfg struct {
+				VLLM *struct {
+					EndpointDiscovery *struct {
+						DiscoverModelLimits bool `json:"discoverModelLimits"`
+					} `json:"endpointDiscovery"`
+				} `json:"vllm"`
+			}
+			if decodeParameters(p.Parameters, &cfg) != nil { // the router's own decoding fails
+				continue
+			}
+			if cfg.VLLM != nil && cfg.VLLM.EndpointDiscovery != nil && cfg.VLLM.EndpointDiscovery.DiscoverModelLimits {
 				return fmt.Errorf("plugin %q probes model limits (vllm.endpointDiscovery.discoverModelLimits) on a 30 s "+
 					"wall-clock schedule outside the simulation; leave discoverModelLimits off, give its vLLM backend a "+
 					"fixed url, or use the estimate backend", p.name())
 			}
 		case "prefix-cache-affinity-filter":
-			if src, _ := p.Parameters["ttftSource"].(string); src == "latencyPredictor" {
+			cfg := prefixcacheaffinity.DefaultConfig
+			if decodeParameters(p.Parameters, &cfg) != nil {
+				continue
+			}
+			if cfg.TTFTSource == prefixcacheaffinity.TTFTSourceLatencyPredictor {
 				return fmt.Errorf("plugin %q reads TTFT from the latency predictor (ttftSource latencyPredictor), an "+
 					"external service; use ttftSource prefillThroughput, which reads the in-flight load", p.name())
 			}
 		case "precise-prefix-cache-producer":
-			indexer, _ := p.Parameters["indexerConfig"].(map[string]any)
-			index, _ := indexer["kvBlockIndexConfig"].(map[string]any)
-			if enabled(index["redisConfig"]) {
-				return fmt.Errorf("plugin %q keeps its index in Redis, an external service", p.name())
-			}
-			if enabled(index["costAwareMemoryConfig"]) {
-				return fmt.Errorf("plugin %q uses the cost-aware index, whose lookups range a sync.Map in no fixed order", p.name())
-			}
-			events, _ := p.Parameters["kvEventsConfig"].(map[string]any)
-			if c, set := events["concurrency"]; set { // another type fails the router's own decoding
-				if n, ok := c.(float64); ok && n <= 0 {
-					return fmt.Errorf("plugin %q sets kvEventsConfig.concurrency %v; the router refuses a value that is not positive", p.name(), c)
+			// The plugin's own parser, so an empty block enables its backend with defaults as it does there.
+			var raw *json.Decoder
+			if p.Parameters != nil {
+				b, err := json.Marshal(p.Parameters)
+				if err != nil {
+					continue
 				}
+				raw = json.NewDecoder(bytes.NewReader(b))
+			}
+			parsed, err := preciseprefixcache.ConfigParser(raw, nil)
+			if err != nil {
+				continue
+			}
+			cfg := parsed.(preciseprefixcache.PluginConfig)
+			if index := cfg.IndexerConfig.KVBlockIndexConfig; index != nil {
+				if index.RedisConfig != nil {
+					return fmt.Errorf("plugin %q keeps its index in Redis, an external service", p.name())
+				}
+				if index.CostAwareMemoryConfig != nil {
+					return fmt.Errorf("plugin %q uses the cost-aware index, whose lookups range a sync.Map in no fixed order", p.name())
+				}
+			}
+			if events := cfg.KVEventsConfig; events != nil && events.Concurrency <= 0 {
+				return fmt.Errorf("plugin %q sets kvEventsConfig.concurrency %d; the router refuses a value that is not positive", p.name(), events.Concurrency)
 			}
 		}
 	}
@@ -482,6 +510,19 @@ func topologyRefusal(doc topologyDoc) error {
 
 // enabled reports whether a configuration value switches a feature on: true, or a non-empty
 // block of settings.
+// decodeParameters decodes a plugin's parameters into cfg with encoding/json, as the router's
+// loader hands them to the plugin: keys match case-insensitively.
+func decodeParameters(params map[string]any, cfg any) error {
+	if params == nil {
+		return nil
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, cfg)
+}
+
 func enabled(v any) bool {
 	switch v := v.(type) {
 	case bool:
