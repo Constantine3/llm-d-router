@@ -3,7 +3,7 @@
 #   - it cannot affect a routing decision in an embedded router (a latency metric, a log rate
 #     limit, a debug dump, an order-insensitive map walk), or
 #   - it runs only in a plugin or path the embedder refuses: the BLIS simulator rejects
-#     unsupported plugins at startup (sim/llmd/support.go), so their code never runs hosted.
+#     unsupported plugins at startup (pkg/embed/support.go), so their code never runs hosted.
 # It is NOT a claim that every entry is harmless in every embedding; a new embedder that admits
 # one of these plugins must convert its entries to hosting.Runtime first.
 #
