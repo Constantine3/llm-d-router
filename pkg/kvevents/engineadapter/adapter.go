@@ -53,7 +53,7 @@ func Register(engineType string, factory Factory) {
 
 // engineTypes returns the registered engine types, sorted.
 func engineTypes() []string {
-	return slices.Sorted(maps.Keys(registry))
+	return slices.Sorted(maps.Keys(registry)) //blis:wallclock-ok sorted
 }
 
 // NewAdapter creates the EngineAdapter registered for engineType. An empty

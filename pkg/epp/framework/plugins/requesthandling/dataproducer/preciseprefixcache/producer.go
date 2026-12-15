@@ -547,7 +547,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 				mmMatches = map[string]int{}
 				mmTokens = map[string]int{}
 			}
-			for pod, m := range promptMatches {
+			for pod, m := range promptMatches { //blis:wallclock-ok per-pod sums
 				mmMatches[pod] += countMMMatchedBlocks(mm.blockIndices, m.MatchedBlocks)
 				mmTokens[pod] += countMMMatchedTokens(mm.features, m.MatchedBlocks, blockSizeTokens)
 			}
@@ -556,7 +556,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 			matches = promptMatches
 			continue
 		}
-		for pod, m := range promptMatches {
+		for pod, m := range promptMatches { //blis:wallclock-ok per-pod sums
 			matches[pod] = addPodMatch(matches[pod], m)
 		}
 	}
@@ -593,7 +593,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 			tiers = map[string]int{} // no match: consumers still read a map
 		} else if scale != 1 {
 			tiers = maps.Clone(tiers)
-			for tier, count := range tiers {
+			for tier, count := range tiers { //blis:wallclock-ok per-tier scaling
 				tiers[tier] = count * scale
 			}
 		}

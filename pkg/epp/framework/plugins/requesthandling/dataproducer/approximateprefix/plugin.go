@@ -542,13 +542,13 @@ func (p *dataProducer) mergedKeys(endpointID string) *mergedKeySet {
 func (s *mergedKeySet) pruneAndDiff(active map[string]struct{}) map[string]struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for k := range s.keys {
+	for k := range s.keys { //blis:wallclock-ok a set difference
 		if _, ok := active[k]; !ok {
 			delete(s.keys, k)
 		}
 	}
 	novel := make(map[string]struct{})
-	for k := range active {
+	for k := range active { //blis:wallclock-ok a set difference
 		if _, ok := s.keys[k]; !ok {
 			novel[k] = struct{}{}
 		}

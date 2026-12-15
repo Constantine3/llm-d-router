@@ -294,7 +294,7 @@ func (a *partialBlockAnchors) remove(
 	if len(pod.dependents) > 0 {
 		seen := make(map[kvblock.BlockHash]struct{})
 		for _, hash := range evicted {
-			for requestKey := range pod.dependents[namespacedEngineKey(modelSeed, hash)] {
+			for requestKey := range pod.dependents[namespacedEngineKey(modelSeed, hash)] { //blis:wallclock-ok each dependent is evicted on its own (Peek, Remove)
 				if _, ok := seen[requestKey]; !ok {
 					seen[requestKey] = struct{}{}
 					dependents = append(dependents, requestKey)

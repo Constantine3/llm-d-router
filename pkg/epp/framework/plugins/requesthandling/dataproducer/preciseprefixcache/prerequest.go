@@ -76,7 +76,7 @@ type blockKeysState struct {
 // Clone implements plugin.StateData.
 func (s *blockKeysState) Clone() plugin.StateData {
 	cp := make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(s.perFormatKeys))
-	for format, prompts := range s.perFormatKeys {
+	for format, prompts := range s.perFormatKeys { //blis:wallclock-ok a map copy
 		keys := make([][]kvblock.BlockHash, len(prompts))
 		for i, prompt := range prompts {
 			keys[i] = append([]kvblock.BlockHash(nil), prompt...)

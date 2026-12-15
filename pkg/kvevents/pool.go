@@ -906,7 +906,7 @@ func (p *Pool) mappedRequestKeys(
 func observeProcessingLag(timestamp float64) {
 	sec, nsec := math.Modf(timestamp)
 	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
-	lag := time.Since(eventTime).Seconds()
+	lag := time.Since(eventTime).Seconds() //blis:wallclock-ok a lag metric against the engine's wall-clock timestamp; no decision reads it
 	if lag < 0 {
 		lag = 0
 	}
