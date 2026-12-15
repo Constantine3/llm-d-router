@@ -259,6 +259,9 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			if err := kvevents.CheckConfig(config.KVEventsConfig); err != nil {
 				return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 			}
+			if _, err := engineadapter.NewAdapter(config.KVEventsConfig.EngineType); err != nil {
+				return nil, fmt.Errorf("failed to create KV-events engine adapter: %w", err)
+			}
 		}
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())

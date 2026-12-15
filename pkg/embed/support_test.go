@@ -201,6 +201,10 @@ func TestNewRefusals(t *testing.T) {
 			refusedPrefix + `plugin "precise-prefix-cache-producer" sets kvEventsConfig.concurrency 0; the router refuses a value that is not positive`},
 		{"affinity filter on the latency predictor, capitalized key", withConfig("plugins:\n- type: prefix-cache-affinity-filter\n  parameters:\n    TTFTSource: latencyPredictor\n"),
 			refusedPrefix + `plugin "prefix-cache-affinity-filter" reads TTFT from the latency predictor (ttftSource latencyPredictor), an external service`},
+		{"kv events unregistered engine type", withConfig("plugins:\n- type: token-producer\n  parameters:\n    modelName: m\n    vllm:\n      url: http://render.embedtest.local:8000\n" +
+			"- type: precise-prefix-cache-producer\n  parameters:\n    kvEventsConfig:\n      engineType: trtllm\n"),
+			"llm-d router: failed to parse configuration: failed to load the configuration - plugin instantiation failed: failed to create plugin 'precise-prefix-cache-producer' " +
+				`(type: precise-prefix-cache-producer): failed to create precise-prefix-cache-producer plugin: failed to create KV-events engine adapter: unsupported engine type: "trtllm"`},
 		{"kv events concurrency 0", withConfig("plugins:\n- type: precise-prefix-cache-producer\n  parameters:\n    kvEventsConfig:\n      concurrency: 0\n"),
 			refusedPrefix + `plugin "precise-prefix-cache-producer" sets kvEventsConfig.concurrency 0; the router refuses a value that is not positive`},
 		{"flow control cross replica", withConfig("flowControl:\n  crossReplica:\n    syncerPluginRef: s\n"),
