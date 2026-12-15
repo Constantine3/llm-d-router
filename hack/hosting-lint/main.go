@@ -305,7 +305,7 @@ func scanFile(pkg *packages.Package, f *ast.File, rel string, src []byte, uses m
 
 var pkgFuncs = map[string]map[string]bool{
 	"time":                              {"Now": true, "Since": true, "Until": true, "NewTicker": true, "NewTimer": true, "AfterFunc": true, "After": true, "Tick": true, "Sleep": true},
-	"context":                           {"WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
+	"context":                           {"AfterFunc": true, "WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
 	"github.com/google/uuid":            {"New": true, "NewString": true, "NewRandom": true},
 	"net/http":                          {"Get": true, "Post": true, "Head": true, "PostForm": true},
 	"github.com/jellydator/ttlcache/v3": {"New": true},

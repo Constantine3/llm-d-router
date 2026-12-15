@@ -32,6 +32,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/utils/clock"
@@ -140,5 +141,36 @@ func (t hostedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func (t hostedTransport) CloseIdleConnections() {
 	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
 		c.CloseIdleConnections()
+	}
+}
+
+// AfterFunc is context.AfterFunc for code that may run under a hosted runtime. Under a runtime
+// that is not hosted it is context.AfterFunc. Under a hosted runtime the callback must not run on
+// a goroutine the host cannot see, so f runs on Runtime.Go after a Park on ctx being done; stop
+// prevents f from running and reports whether it did, as context.AfterFunc's stop does.
+func AfterFunc(ctx context.Context, f func()) (stop func() bool) {
+	rt := From(ctx)
+	if !rt.Hosted() {
+		return context.AfterFunc(ctx, f)
+	}
+	const pending, started, stopped = 0, 1, 2
+	var state atomic.Int32
+	stopCh := make(chan struct{})
+	rt.Go(func() {
+		rt.Park(func() bool { return ctx.Err() != nil || state.Load() != pending })
+		select {
+		case <-ctx.Done():
+			if state.CompareAndSwap(pending, started) {
+				f()
+			}
+		case <-stopCh:
+		}
+	})
+	return func() bool {
+		if state.CompareAndSwap(pending, stopped) {
+			close(stopCh)
+			return true
+		}
+		return false
 	}
 }
