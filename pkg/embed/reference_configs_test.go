@@ -174,14 +174,12 @@ func counts(seq []string) map[string]int {
 	return m
 }
 
-// TestRoundRobinOfAnEvenPDPoolReachesEveryEndpointButIsNotStrict states what the round-robin P/D
-// file does in a hosted router. The max-score picker draws one counter at every profile pick, so
-// with a prefill and a decode pick per request one might expect an even-sized pool to see only
-// every other endpoint. It does not: the candidates reach the picker in a seeded random order
-// (scheduler_profile.go), so rotating them by any counter leaves the choice uniformly random.
-// Every endpoint of every pool is used, and the choice is not a fixed cycle. It is not strict
-// per-request round-robin.
-func TestRoundRobinOfAnEvenPDPoolReachesEveryEndpointButIsNotStrict(t *testing.T) {
+// TestRoundRobinOfAPDPoolIsStrictPerPool states what the round-robin P/D file does in a hosted
+// router. Every candidate scores 0; the max-score picker sorts the tied candidates by name and
+// rotates them by a counter kept per candidate pool (picker.PoolKey), so the prefill pool and the
+// decode pool each rotate in a fixed cycle, one step per request, and every endpoint gets an equal
+// share.
+func TestRoundRobinOfAPDPoolIsStrictPerPool(t *testing.T) {
 	for _, size := range []int{2, 4, 3} { // two even pools and an odd one
 		t.Run(fmt.Sprintf("%dP%dD", size, size), func(t *testing.T) {
 			p := newRefPool(t, refConfig(t, "round-robin-pd.yaml"), size, size, 0, nil)
@@ -200,21 +198,20 @@ func TestRoundRobinOfAnEvenPDPoolReachesEveryEndpointButIsNotStrict(t *testing.T
 					t.Errorf("%s pool of %d: only %d endpoints were ever chosen: %v", pool, size, len(c), c)
 				}
 				for ep, n := range c {
-					if n < requests/size/2 {
-						t.Errorf("%s pool of %d: %s chosen %d of %d times, far below an equal share", pool, size, ep, n, requests)
+					if n != requests/size {
+						t.Errorf("%s pool of %d: %s chosen %d of %d times, want exactly %d", pool, size, ep, n, requests, requests/size)
 					}
 				}
-				if isCycle(seq, size) {
-					t.Errorf("%s pool of %d: the choice is a fixed cycle; the index says it is not", pool, size)
+				if !isCycle(seq, size) {
+					t.Errorf("%s pool of %d: the choice is not a fixed cycle; the index says it is: %v", pool, size, seq[:2*size])
 				}
-				t.Logf("%s pool of %d: counts %v", pool, size, c)
 			}
 		})
 	}
 }
 
-// TestRoundRobinOfAColocatedPoolIsNotStrict: the same holds without disaggregation.
-func TestRoundRobinOfAColocatedPoolIsNotStrict(t *testing.T) {
+// TestRoundRobinOfAColocatedPoolIsStrict: the same holds without disaggregation.
+func TestRoundRobinOfAColocatedPoolIsStrict(t *testing.T) {
 	p := newRefPool(t, refConfig(t, "round-robin.yaml"), 0, 0, 4, nil)
 	var seq []string
 	for i := 0; i < 200; i++ {
@@ -225,8 +222,8 @@ func TestRoundRobinOfAColocatedPoolIsNotStrict(t *testing.T) {
 	if len(c) != 4 {
 		t.Errorf("only %d of 4 endpoints were chosen: %v", len(c), c)
 	}
-	if isCycle(seq, 4) {
-		t.Error("the choice is a fixed cycle; the index says it is not")
+	if !isCycle(seq, 4) {
+		t.Errorf("the choice is not a fixed cycle; the index says it is: %v", seq[:8])
 	}
 }
 

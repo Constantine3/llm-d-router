@@ -324,11 +324,11 @@ func TestIndexKnobsMatchFiles(t *testing.T) {
 	}
 }
 
-// TestRoundRobinOutsideHostingIsNotStrict: the round-robin file run through the router's
-// scheduler without a hosted runtime, as the endpoint picker runs it, does not rotate the
-// endpoints in a fixed order either. The picker's counter rotates a candidate list whose order
-// is Go map order.
-func TestRoundRobinOutsideHostingIsNotStrict(t *testing.T) {
+// TestRoundRobinOutsideHostingIsStrict: the round-robin file run through the router's
+// scheduler without a hosted runtime, as the endpoint picker runs it, rotates the endpoints in a
+// fixed cycle too. The picker sorts the tied candidates by name before it rotates them, so Go map
+// order does not reach the choice.
+func TestRoundRobinOutsideHostingIsStrict(t *testing.T) {
 	r, _, err := load(t, readRef(t, "round-robin.yaml"))
 	require.NoError(t, err)
 	sched := scheduling.NewSchedulerWithConfig(r.schedulerConfig)
@@ -353,7 +353,7 @@ func TestRoundRobinOutsideHostingIsNotStrict(t *testing.T) {
 			cycle = false
 		}
 	}
-	require.False(t, cycle, "the choice is a fixed cycle; the index says it is not")
+	require.True(t, cycle, "the choice is not a fixed cycle; the index says it is: %v", seq[:8])
 }
 
 // TestIndexSeparatesEffectiveFromIneffectiveParameters: the index lists a parameter as a knob only
