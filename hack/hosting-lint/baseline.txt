@@ -54,12 +54,13 @@
 #     merges config-time dependencies, Required before Optional. None depends on walk order.
 #   pkg/kvevents subscriber_manager.go, zmq_subscriber.go: the hosted precise-prefix producer takes KV
 #     events through IngestKVEvents and builds no SubscriberManager or ZMQ subscriber (area D hook).
-#   Renamed from v1.0.0 entries, same use and reason: tokens.go ReferencesFile (any-match), datastore
-#     Clear (pool deletion only), datalayer Registry.Keys, common/request/types.go (moved from
-#     interface/requesthandling), inflightload recordEndOfStreamCompletions (per-profile commutative
-#     releases), preciseprefixcache matchEndpointBlockKeys (per-pod sums), anthropic isEventStream
-#     (Content-Type any-match), handlers/response.go and requestcontrol director/plugin_executor
-#     time.Since (plugin latency metrics, fwkrc -> fwkrh).
+#   Renamed from v1.0.0 entries, same use and reason: preciseprefixcache matchEndpointBlockKeys
+#     (per-pod sums), handlers/response.go and requestcontrol director/plugin_executor time.Now
+#     (plugin latency metrics, fwkrc -> fwkrh). Areas A and B annotated the other renamed uses
+#     //blis:wallclock-ok in place (tokens.go, datastore Clear, Registry.Keys, types.go,
+#     inflightload, anthropic, the time.Since halves), so their entries are gone.
+#   cross_plugin/{p2p,redis} context.AfterFunc (flagged since area B): close on context end, in
+#     the same not-audited and refused syncers as above.
 cmd/epp/runner/config_reload.go	Runner.runConfigWatcher	time.Now	1	started := time.Now()
 cmd/epp/runner/config_reload.go	Runner.runConfigWatcher	time.Since	1	"duration", time.Since(started), "contentHash", hash, "scheduler-config", schedulerConfig)
 cmd/epp/runner/config_reload.go	Runner.runConfigWatcher	time.Since	1	logger.Error(attempt.Err, "config reload failed", "result", result, "generation", reloadable.Generation(), "duration", time.Since(started))
@@ -87,7 +88,6 @@ pkg/common/observability/metrics/cardinality.go	SetFairnessIDLabelLimit	range-ma
 pkg/common/observability/profiling/pprof.go	SetupPprofHandlers	range-map	1	for path, h := range PprofHandlers() {
 pkg/common/observability/toolcalling/fields.go	equalJSONValues	range-map	1	for key, value := range left {
 pkg/common/observability/tracing/grpc.go	grpcMetadataCarrier.Keys	range-map	1	for key := range c.metadata {
-pkg/common/request/tokens.go	ReferencesFile	range-map	1	for _, nested := range t {
 pkg/epp/config/file_watcher.go	FileWatcher.Run	time.NewTicker	1	poll := time.NewTicker(w.poll)
 pkg/epp/config/file_watcher.go	FileWatcher.Run	time.NewTimer	1	timer = time.NewTimer(w.debounce)
 pkg/epp/config/loader/configloader.go	buildSchedulerConfig	range-map	1	for name, plugin := range handle.GetAllPluginsWithNames() {
@@ -156,7 +156,6 @@ pkg/epp/datalayer/manager.go	variantSourceMap.findFirst	sync.Map.Range	1	m.m.Ran
 pkg/epp/datalayer/runtime.go	Runtime.NewEndpoint	range-map	1	for _, d := range r.dispatchers.Dispatchers() {
 pkg/epp/datalayer/runtime.go	Runtime.findSourceByType	range-map	1	for name, disp := range r.dispatchers.Dispatchers() {
 pkg/epp/datalayer/runtime.go	Runtime.validateNoCrossVariantCollisions	range-map	1	for name, disp := range r.dispatchers.Dispatchers() {
-pkg/epp/datastore/datastore.go	datastore.Clear	sync.Map.Range	1	ds.pods.Range(func(k, _ any) bool {
 pkg/epp/datastore/datastore.go	datastore.ObjectiveGetAll	range-map	1	for _, v := range ds.objectives {
 pkg/epp/datastore/datastore.go	datastore.PodDelete	sync.Map.Range	1	ds.pods.Range(func(k, v any) bool {
 pkg/epp/datastore/datastore.go	datastore.podResyncAll	sync.Map.Range	1	ds.pods.Range(func(k, v any) bool {
@@ -185,12 +184,9 @@ pkg/epp/flowcontrol/registry/registry.go	NewFlowRegistry	range-map	1	for prio, b
 pkg/epp/flowcontrol/registry/registry_helpers.go	priorityBandAccessor.FlowKeys	range-map	1	for id := range a.band.queues {
 pkg/epp/flowcontrol/registry/registry_helpers.go	priorityBandAccessor.IterateQueues	sync.Map.Range	1	a.band.activeQueues.Range(func(_, v any) bool {
 pkg/epp/framework/common/observability/multimodal/multimodal.go	Summary	range-map	1	for m := range seen {
-pkg/epp/framework/common/request/types.go	GenerateRequest.String	range-map	1	for k := range r.Features.MMHashes {
-pkg/epp/framework/common/request/types.go	GenerateRequest.setGenerateRequestFeatures	range-map	1	for modality, placeholders := range features.MMPlaceholders {
 pkg/epp/framework/interface/datalayer/attributemap.go	Attributes.Clone	sync.Map.Range	1	a.data.Range(func(key, value any) bool {
 pkg/epp/framework/interface/datalayer/attributemap.go	Attributes.Keys	sync.Map.Range	1	a.data.Range(func(key, _ any) bool {
 pkg/epp/framework/interface/datalayer/registry.go	BuildRegistry	range-map	1	for dk, val := range prod.Produces() {
-pkg/epp/framework/interface/datalayer/registry.go	Registry.Keys	range-map	1	for k := range r.entries {
 pkg/epp/framework/interface/datalayer/registry.go	Registry.ValidateConsumer	range-map	1	for dk, val := range deps.Optional {
 pkg/epp/framework/interface/datalayer/registry.go	Registry.ValidateConsumer	range-map	1	for dk, val := range deps.Required {
 pkg/epp/framework/interface/plugin/handle.go	eppHandlePlugins.GetAllPlugins	range-map	1	for _, plugin := range h.plugins {
@@ -225,11 +221,13 @@ pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go	P2PSyncer.sen
 pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go	P2PSyncer.sendValues	range-map	1	for endpointID, data := range values {
 pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go	P2PSyncer.stream	go-statement	1	go func() { ended <- stream.RecvMsg(new([]byte)) }()
 pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go	P2PSyncer.stream	time.Now	1	defer func() { link.downSince.Store(time.Now().UnixNano()) }()
+pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go	newP2PSyncer	context.AfterFunc	1	context.AfterFunc(ctx, s.close)
 pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go	newP2PSyncer	uuid.NewString	1	replicaID: podName + "-" + uuid.NewString(),
 pkg/epp/framework/plugins/datalayer/cross_plugin/redis/redis_syncer.go	RedisSyncer.SetBatch	context.WithTimeout	1	chunkCtx, cancel := context.WithTimeout(ctx, timeout)
 pkg/epp/framework/plugins/datalayer/cross_plugin/redis/redis_syncer.go	RedisSyncer.SetBatch	sync.WaitGroup.Go	1	wg.Go(func() {
 pkg/epp/framework/plugins/datalayer/cross_plugin/redis/redis_syncer.go	RedisSyncer.SetBatch	sync.WaitGroup.Wait	1	wg.Wait()
 pkg/epp/framework/plugins/datalayer/cross_plugin/redis/redis_syncer.go	RedisSyncer.cachePeerAggregate	maps.Keys	1	fields := slices.Sorted(maps.Keys(raw))
+pkg/epp/framework/plugins/datalayer/cross_plugin/redis/redis_syncer.go	RedisSyncerFactory	context.AfterFunc	1	context.AfterFunc(handle.Context(), func() { _ = client.Close() })
 pkg/epp/framework/plugins/datalayer/cross_plugin/redis/redis_syncer.go	RedisSyncerFactory	uuid.NewString	1	replicaID := hostname + "-" + uuid.NewString()
 pkg/epp/framework/plugins/datalayer/discovery/file/plugin.go	FileDiscovery.DumpState	range-map	1	for id := range f.endpoints {
 pkg/epp/framework/plugins/datalayer/discovery/file/plugin.go	FileDiscovery.load	range-map	1	for id := range old {
@@ -292,7 +290,6 @@ pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/plugin.go	dat
 pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.Now	1	e := &entry{hashes: hashes, pods: pods, enqueued: time.Now()}
 pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.Since	1	log.FromContext(ctx).V(logutil.DEBUG).Info("burst batch sealed", "wait_ms", time.Since(e.enqueued).Milliseconds())
 pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.PreRequest	range-map	1	for profileName, profileResult := range result.ProfileResults {
-pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.recordEndOfStreamCompletions	range-map	1	for profileName, profileResult := range result.ProfileResults {
 pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range endpointSet {
 pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range requestCounts {
 pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range tokenCounts {
@@ -376,7 +373,6 @@ pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vl
 pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	time.Since	1	defer func() { r.observeRender(ctx, path, timeout, time.Since(start), err) }()
 pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSONAttempt	context.WithTimeout	1	reqCtx, cancel = context.WithTimeout(reqCtx, r.attemptTimeout)
 pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSONAttempt	http.Client.Do	1	httpResp, err := r.client.Do(httpReq)
-pkg/epp/framework/plugins/requesthandling/parsers/anthropic/anthropic.go	isEventStream	range-map	1	for k, v := range headers {
 pkg/epp/framework/plugins/requesthandling/parsers/openai/openai.go	extractUsageHeaders	range-map	1	for header, target := range map[string]*int{
 pkg/epp/framework/plugins/requesthandling/parsers/openai/openai.go	headerValue	range-map	1	for key, value := range headers {
 pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp/sglanghttp.go	isEventStream	range-map	1	for key, value := range headers {
@@ -488,7 +484,6 @@ pkg/epp/handlers/request.go	StreamingServer.generateHeaders	range-map	1	for key,
 pkg/epp/handlers/request.go	StreamingServer.generateHeaders	range-map	1	for key, value := range traceHeaders {
 pkg/epp/handlers/request.go	StreamingServer.generateMetadata	range-map	1	for endpointAddress, score := range endpointScores {
 pkg/epp/handlers/response.go	StreamingServer.HandleResponseBody	time.Now	1	before := time.Now()
-pkg/epp/handlers/response.go	StreamingServer.HandleResponseBody	time.Since	1	elapsed := time.Since(before).Seconds()
 pkg/epp/handlers/response.go	StreamingServer.generateResponseHeaders	range-map	1	for key, value := range reqCtx.Response.Headers {
 pkg/epp/metrics/config_reload.go	RecordConfigReloadSuccess	time.Now	1	configLastReloadSuccess.Set(float64(time.Now().Unix()))
 pkg/epp/metrics/metrics.go	RecordCrossReplicaCycleOutcome	range-map	1	for outcome, n := range map[string]int{
@@ -497,20 +492,13 @@ pkg/epp/requestcontrol/admission.go	FlowControlAdmissionController.Admit	time.Si
 pkg/epp/requestcontrol/director.go	Director.GetRandomEndpoint	rand.Intn	1	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive
 pkg/epp/requestcontrol/director.go	Director.loadOrCreateResponseBodyQueue	go-statement	1	go d.processResponseBodyQueue(q)
 pkg/epp/requestcontrol/director.go	Director.runAdmissionPlugins	time.Now	1	before := time.Now()
-pkg/epp/requestcontrol/director.go	Director.runAdmissionPlugins	time.Since	1	metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before))
 pkg/epp/requestcontrol/director.go	Director.runPreRequestPlugins	time.Now	1	before := time.Now()
-pkg/epp/requestcontrol/director.go	Director.runPreRequestPlugins	time.Since	1	metrics.RecordPluginProcessingLatency(fwkrh.PreRequestExtensionPoint, name.Type, name.Name, time.Since(before))
 pkg/epp/requestcontrol/director.go	Director.runRequestHeaderProcessors	time.Now	1	before := time.Now()
-pkg/epp/requestcontrol/director.go	Director.runRequestHeaderProcessors	time.Since	1	metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before))
 pkg/epp/requestcontrol/director.go	Director.runResponseBodyPlugins	time.Now	1	before := time.Now()
-pkg/epp/requestcontrol/director.go	Director.runResponseBodyPlugins	time.Since	1	scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
 pkg/epp/requestcontrol/director.go	Director.runResponseHeaderPlugins	time.Now	1	before := time.Now()
-pkg/epp/requestcontrol/director.go	Director.runResponseHeaderPlugins	time.Since	1	metrics.RecordPluginProcessingLatency(fwkrh.ResponseReceivedExtensionPoint, name.Type, name.Name, time.Since(before))
 pkg/epp/requestcontrol/director.go	Director.runScreeners	time.Now	1	before := time.Now()
 pkg/epp/requestcontrol/director.go	Director.runScreeners	time.Since	1	name.Type, name.Name, time.Since(before))
-pkg/epp/requestcontrol/director_hosted.go	modelRewriteIntN	rand.Intn	1	return rand.Intn(n) //#nosec G404 -- model traffic split, not security-sensitive
 pkg/epp/requestcontrol/plugin_executor.go	runProducers	time.Now	1	before := time.Now()
-pkg/epp/requestcontrol/plugin_executor.go	runProducers	time.Since	1	metrics.RecordPluginProcessingLatency(extensionPoint, plugin.TypedName().Type, plugin.TypedName().Name, time.Since(before))
 pkg/epp/scheduling/scheduler.go	Scheduler.Schedule	maps.Keys	1	for _, name := range slices.Sorted(maps.Keys(profileRunErrors)) {
 pkg/epp/scheduling/scheduler.go	Scheduler.Schedule	maps.Keys	1	names := slices.Collect(maps.Keys(profiles))
 pkg/epp/scheduling/scheduler.go	Scheduler.Schedule	time.Now	2	before := time.Now()
