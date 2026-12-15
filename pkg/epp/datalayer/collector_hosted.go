@@ -18,41 +18,37 @@ package datalayer
 
 import (
 	"context"
-	"errors"
 	"time"
-
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-// startHosted is Start for a hosted runtime: collection runs on the runtime's schedule instead of
-// on a goroutine of its own.
-func (c *Collector) startHosted(ctx context.Context, rt hosting.Runtime, interval time.Duration, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) error {
-	if len(dispatchers) == 0 {
-		return errors.New("cannot start collector with empty dispatchers")
-	}
-	for _, d := range dispatchers {
-		if d == nil {
-			return errors.New("cannot add nil dispatcher")
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+// hostedSchedule is the Ticker a hosted runtime's collector gets: Start hands the polls to the
+// runtime's Every instead of running a goroutine of its own. It never ticks.
+type hostedSchedule struct {
+	rt       hosting.Runtime
+	interval time.Duration
+}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cancel != nil {
-		return errors.New("collector start called multiple times")
+func (hostedSchedule) Channel() <-chan time.Time { return nil }
+func (hostedSchedule) Stop()                     {}
+
+// collectorTicker returns the collector's Ticker for a poll every interval: a hostedSchedule
+// under a hosted runtime, a time.Ticker otherwise.
+func collectorTicker(ctx context.Context, interval time.Duration) Ticker {
+	if rt := hosting.From(ctx); rt.Hosted() {
+		return hostedSchedule{rt: rt, interval: interval}
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	c.cancel = cancel
-	close(c.done) // no goroutine to wait for in Stop
-	logger := log.FromContext(ctx).WithValues("endpoint", ep.GetMetadata().GetIPAddress())
-	rt.Every(ctx, "datalayer-collector/"+ep.GetMetadata().GetID().String(), interval, func(ctx context.Context) {
-		collectOnce(ctx, logger, ep, dispatchers)
+	return NewTimeTicker(interval)
+}
+
+// startHosted runs poll on the runtime's Every until ctx is done. The loop name is
+// "datalayer-collector/<endpoint ID>": a host recognizes collector loops by it (scrape jitter,
+// warm start, idle fast-forward). No goroutine runs, so Stop has nothing to wait for. c.mu is held.
+func (c *Collector) startHosted(ctx context.Context, s hostedSchedule, ep fwkdl.Endpoint, poll func(context.Context) bool) {
+	close(c.done)
+	s.rt.Every(ctx, "datalayer-collector/"+ep.GetMetadata().GetID().String(), s.interval, func(ctx context.Context) {
+		poll(ctx)
 	})
-	return nil
 }

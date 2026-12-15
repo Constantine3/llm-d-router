@@ -504,9 +504,7 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 			logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
 			return nil
 		}
-		// TODO(v1.1.0-hosting): start the collector with collector.startHosted under a hosted runtime
-		// (v1.0.0-blis.7 pkg/epp/datalayer/runtime.go:32,490-496).
-		ticker := NewTimeTicker(r.pollingInterval)
+		ticker := collectorTicker(ctx, r.pollingInterval) // a hostedSchedule under a hosted runtime
 		if err := collector.Start(ctx, ticker, endpoint, dispatchers); err != nil {
 			logger.Error(err, "failed to start collector for endpoint", "endpoint", key)
 			r.collectors.Remove(key)
