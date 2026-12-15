@@ -29,6 +29,11 @@ import (
 )
 
 // collectOnce runs every dispatcher once for ep.
+//
+// TODO(v1.1.0-hosting): this is a second copy of the dispatch loop in Collector.run
+// (collector.go), and v1.1.0 changed that loop (intervalDispatcher, poll timing, PollStatus
+// recording), so the copy no longer matches. Replace it with minimal in-place hooks in
+// collector.go; the v1.0.0-blis.7 call site was pkg/epp/datalayer/collector.go:126.
 func collectOnce(ctx context.Context, logger logr.Logger, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) {
 	rt := hosting.From(ctx)
 	for _, disp := range dispatchers {

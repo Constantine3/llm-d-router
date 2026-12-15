@@ -20,34 +20,39 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	"github.com/llm-d/llm-d-router/pkg/common/routing"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
 // passthroughHandler is the chi NotFound catch-all: any path the coordinator
 // does not register (e.g. /v1/models, /v1/messages/count_tokens, /v1/embeddings)
 // is reverse-proxied to the gateway with x-llm-d-epp-profile: decode, so EPP dispatches
 // it to a decode pod. Method, body, query, and forwarded headers are preserved;
-// X-Request-Id is validated and replaced with a UUID if malformed, matching
-// handleInference's sanitization.
+// X-Request-Id is validated and replaced with a UUID if malformed, and
+// coordinator-owned headers are stripped from the request and the response,
+// as on the registered paths.
 type passthroughHandler struct {
-	gatewayURL         *url.URL
-	transport          http.RoundTripper
-	maxRequestBodySize int64
+	gatewayURL          *url.URL
+	transport           http.RoundTripper
+	maxRequestBodySize  int64
+	markUnsanitizedBody bool
 }
 
 // newPassthroughHandler resolves and validates the gateway target once, at
@@ -55,7 +60,7 @@ type passthroughHandler struct {
 // than the first passthrough request. maxRequestBodySize is the same MB
 // bound New() applies to /v1/chat/completions et al; the passthrough enforces
 // it via http.MaxBytesReader so unregistered paths cannot bypass the cap.
-func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64) (*passthroughHandler, error) {
+func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool) (*passthroughHandler, error) {
 	if gwClient == nil {
 		return nil, errors.New("server: gateway client is required")
 	}
@@ -67,9 +72,10 @@ func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64) (
 		return nil, fmt.Errorf("server: gateway URL %q is missing a host", gwClient.BaseURL())
 	}
 	return &passthroughHandler{
-		gatewayURL:         gatewayURL,
-		transport:          gwClient.Transport(),
-		maxRequestBodySize: maxRequestBodySize,
+		gatewayURL:          gatewayURL,
+		transport:           gwClient.Transport(),
+		maxRequestBodySize:  maxRequestBodySize,
+		markUnsanitizedBody: markUnsanitizedBody,
 	}, nil
 }
 
@@ -89,46 +95,86 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
 
-	// The passthrough proxies request bodies verbatim and never parses them,
-	// so it cannot detect stream:true without defeating that design. Clear
-	// the write deadline unconditionally: a streaming response would otherwise
-	// be cut by WriteTimeout mid-stream. The trade-off is that non-streaming
-	// passthrough responses lose the slow-client guard; the gateway and
-	// server IdleTimeout still bound stalled connections.
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		logger.V(logutil.DEFAULT).Info("could not clear write deadline", "error", err)
-	}
-
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID)
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, h.markUnsanitizedBody)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
+var forwardedHeaderKeys = []struct {
+	canonical string
+	lower     string
+}{
+	{canonical: "Forwarded", lower: "forwarded"},
+	{canonical: "X-Forwarded-Host", lower: "x-forwarded-host"},
+	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
+}
+
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
-// The director rewrites the outbound scheme/host to the gateway, stamps the
-// decode profile and sanitized request id, and drops a client endpoint pin,
-// which EPP routes on. Transport errors return 502; a
-// failure after the upstream response has started can only surface through
-// ErrorLog, so it is wired to the request-scoped logger.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string) *httputil.ReverseProxy {
+// The rewrite routes the outbound scheme/host to the gateway, strips the
+// coordinator-owned headers, and stamps the decode profile and sanitized
+// request id. Transport errors return 502; a failure after the upstream
+// response has started can only surface through ErrorLog, so it is wired to
+// the request-scoped logger.
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
-		Director: func(r *http.Request) { //nolint:staticcheck // SA1019: Rewrite does not append X-Forwarded-For, which Director does.
-			r.URL.Scheme = gatewayURL.Scheme
-			r.URL.Host = gatewayURL.Host
-			r.Host = gatewayURL.Host
-			r.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
-			r.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
-			r.Header.Del(routing.EndpointPinHeader)
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			nominated := pipeline.ConnectionTokens(pr.In.Header)
+			if !nominated["x-forwarded-for"] {
+				if vals := pr.In.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+					pr.Out.Header["X-Forwarded-For"] = slices.Clone(vals)
+				}
+			}
+
+			if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+				if prior := pr.Out.Header["X-Forwarded-For"]; len(prior) > 0 {
+					clientIP = strings.Join(prior, ", ") + ", " + clientIP
+				}
+				pr.Out.Header.Set("X-Forwarded-For", clientIP)
+			}
+
+			for _, h := range forwardedHeaderKeys {
+				if !nominated[h.lower] {
+					if vals := pr.In.Header.Values(h.canonical); len(vals) > 0 {
+						pr.Out.Header[h.canonical] = slices.Clone(vals)
+					}
+				}
+			}
+
+			pr.Out.URL.Scheme = gatewayURL.Scheme
+			pr.Out.URL.Host = gatewayURL.Host
+			pr.Out.Host = gatewayURL.Host
+
+			pipeline.StripInternalHeaders(pr.Out.Header)
+			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
+			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
+			if markUnsanitizedBody {
+				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
+			}
+		},
+		// A plugin on the decode profile can stamp coordinator-owned headers on
+		// the response.
+		ModifyResponse: func(resp *http.Response) error {
+			pipeline.StripInternalHeaders(resp.Header)
+			return nil
 		},
 		FlushInterval: -1,
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			isGRPC := grpcframe.IsContentType(req.Header.Get(reqcommon.HeaderContentType))
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				switch {
+				case isGRPC:
+					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
+				case isOpenAIPassthroughPath(req.URL.Path):
+					rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusRequestEntityTooLarge, "request body too large")
+				default:
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+				}
 				return
 			}
 			// A request whose context already ended (client disconnected, or a
@@ -143,8 +189,28 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			} else {
 				logger.Error(err, "passthrough proxy error")
 			}
-			w.WriteHeader(http.StatusBadGateway)
+			switch {
+			case isGRPC:
+				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
+			case isOpenAIPassthroughPath(req.URL.Path):
+				rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+			default:
+				w.WriteHeader(http.StatusBadGateway)
+			}
 		},
+	}
+}
+
+// Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.
+func isOpenAIPassthroughPath(path string) bool {
+	switch path {
+	case reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses,
+		reqcommon.PathConversations, reqcommon.PathModels, reqcommon.PathEmbeddings, reqcommon.PathAudioSpeech,
+		reqcommon.PathAudioGenerate, reqcommon.PathImagesGenerations, reqcommon.PathImagesEdits,
+		reqcommon.PathVideos, reqcommon.PathVideosSync:
+		return true
+	default:
+		return false
 	}
 }
 

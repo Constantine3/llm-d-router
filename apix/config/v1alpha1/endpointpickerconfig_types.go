@@ -231,8 +231,9 @@ type DataLayerConfig struct {
 	// independent of the datalayer polling interval. If omitted, a default is used.
 	CrossReplicaSyncInterval *metav1.Duration `json:"crossReplicaSyncInterval,omitempty"`
 	// +optional
-	// CrossReplicaPublishTimeout bounds one endpoint publish, including all
-	// concurrent contributor writes. If omitted, a default is used.
+	// CrossReplicaPublishTimeout bounds one endpoint publish (shared by its
+	// concurrent contributor writes), or one batch chunk per contributor when
+	// the syncer supports batching. If omitted, a default is used.
 	CrossReplicaPublishTimeout *metav1.Duration `json:"crossReplicaPublishTimeout,omitempty"`
 }
 
@@ -343,6 +344,17 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	BodyFieldsSanitizationPolicyStrip       BodyFieldsSanitizationPolicy = "strip"
+	BodyFieldsSanitizationPolicyReject      BodyFieldsSanitizationPolicy = "reject"
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -356,6 +368,40 @@ type RequestHandlerConfig struct {
 	// backend's native priority scheduler can consume it. It is off by default:
 	// when disabled the request body is forwarded unchanged.
 	PropagatePriority bool `json:"propagatePriority,omitempty"`
+
+	// +optional
+	// ComposeFairnessIDs, when true, lets the EPP combine a request's
+	// fairness-ID header (the tenant identity) with its agent-identity attribute
+	// (the session identity) into a single "<tenant>/<session>" flow key. It is
+	// off by default: the fairness-ID header wins and the session identity does
+	// not key the flow. When enabled, "%" and "/" in the header are
+	// percent-encoded so the tenant part stays unambiguous.
+	ComposeFairnessIDs bool `json:"composeFairnessIDs,omitempty"`
+
+	// +optional
+	// RequestStreamUsage, when true, lets the EPP add
+	// stream_options.include_usage to a streamed OpenAI chat completions or
+	// completions request that does not ask for usage, so the model server
+	// reports the token usage that the EPP's token metrics and usage-reading
+	// plugins depend on. The EPP removes the usage-only frame this adds from the
+	// response before it reaches the client. It is off by default: when disabled
+	// the request body is forwarded unchanged.
+	RequestStreamUsage bool `json:"requestStreamUsage,omitempty"`
+
+	// +optional
+	// ForwardInputControlHeaders, when true, lets the EPP pass the client's
+	// input-control headers (objective, fairness ID, TTL, ...) to the chosen
+	// endpoint unchanged instead of stripping them. Set it only on a multi-cluster
+	// hub, whose endpoints are cluster EPPs that apply those headers themselves.
+	// It is off by default: a model server has no use for them.
+	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
+
+	// +optional
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// Valid values are "strip" (default), "reject", and "trustCaller".
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -372,6 +418,18 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.PropagatePriority {
 		parts = append(parts, "PropagatePriority: true")
+	}
+	if rhc.ComposeFairnessIDs {
+		parts = append(parts, "ComposeFairnessIDs: true")
+	}
+	if rhc.RequestStreamUsage {
+		parts = append(parts, "RequestStreamUsage: true")
+	}
+	if rhc.ForwardInputControlHeaders {
+		parts = append(parts, "ForwardInputControlHeaders: true")
+	}
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
@@ -571,6 +629,16 @@ type PriorityBandConfig struct {
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
 
 	// +optional
+	// MaxBytesPerFlow bounds the total queued request bytes for each flow in this priority band.
+	// Accepts standard Kubernetes resource quantities (e.g., "1Mi"). Omitted or "0" disables this limit.
+	MaxBytesPerFlow *resource.Quantity `json:"maxBytesPerFlow,omitempty"`
+
+	// +optional
+	// MaxRequestsPerFlow bounds the queued request count for each flow in this priority band.
+	// Accepts standard Kubernetes resource quantities (e.g., "100"). Omitted or "0" disables this limit.
+	MaxRequestsPerFlow *resource.Quantity `json:"maxRequestsPerFlow,omitempty"`
+
+	// +optional
 	// DefaultRequestTTL replaces the global DefaultRequestTTL for this priority band: the queue-wait bound
 	// while the candidate pool has endpoints. NoEndpointRequestTTL is not band-scoped and still governs
 	// queue wait while the pool is empty. If omitted, the global DefaultRequestTTL is used; "0s" disables
@@ -598,6 +666,14 @@ func (pbc PriorityBandConfig) String() string {
 
 	if pbc.MaxRequests != nil {
 		parts = append(parts, fmt.Sprintf("MaxRequests: %d", pbc.MaxRequests.Value()))
+	}
+
+	if pbc.MaxBytesPerFlow != nil {
+		parts = append(parts, fmt.Sprintf("MaxBytesPerFlow: %d", pbc.MaxBytesPerFlow.Value()))
+	}
+
+	if pbc.MaxRequestsPerFlow != nil {
+		parts = append(parts, fmt.Sprintf("MaxRequestsPerFlow: %d", pbc.MaxRequestsPerFlow.Value()))
 	}
 
 	if pbc.DefaultRequestTTL != nil {

@@ -17,6 +17,7 @@ limitations under the License.
 package coordinate2e
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os/exec"
@@ -33,9 +34,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	inferenceapi "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/test/coordinator/e2e/internal/e2eutil"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
@@ -50,6 +54,15 @@ var coordinatorComponentDocs = sync.OnceValue(func() []string {
 // portForwardExitTimeout bounds each wait for the port-forward process to exit,
 // first after SIGTERM and then after SIGKILL.
 const portForwardExitTimeout = 30 * time.Second
+
+// fastDeploymentOverrides bounds pod shutdown and probe intervals on
+// Deployments created by this suite without editing shared dev manifests.
+func fastDeploymentOverrides() testutils.DeploymentOverrides {
+	return testutils.DeploymentOverrides{
+		TerminationGracePeriodSeconds: ptr.To(int64(1)),
+		ProbePeriodSeconds:            1,
+	}
+}
 
 // stopPortForward stops the port-forward process and waits for it to exit, so
 // the next group on this process can rebind the same host port: a bind that
@@ -75,14 +88,19 @@ func stopPortForward(session *gexec.Session) error {
 }
 
 // createEnvoy applies the active topology's Envoy routing ConfigMap plus the
-// shared Envoy Deployment and Service in nsName. Against an existing cluster
-// (K8S_CONTEXT set) the kind nodePort mapping is unavailable, so it also
-// forwards the gateway port and returns the session for the caller to terminate.
-// It appends to objects as it goes (see createTracked).
-func createEnvoy(nsName string, objects *[]string) *gexec.Session {
+// shared Envoy Deployment and Service in nsName, or the agentgateway manifest
+// when E2E_GATEWAY=agentgateway. It appends created ids to objects without
+// waiting for Deployment readiness; callers wait via podsInDeploymentsReady.
+func createEnvoy(nsName string, objects *[]string) {
 	infraSubs := map[string]string{
 		"${NAMESPACE}":       nsName,
 		"${ENVOY_NODE_PORT}": strconv.Itoa(getGatewayNodePort()),
+	}
+	if gatewayKind == gatewayAgentgateway {
+		infraSubs["${EPP_NAME}"] = eppName
+		ginkgo.By("Applying agentgateway from " + agentgatewayManifest)
+		applyManifest(nsName, agentgatewayManifest, infraSubs, objects)
+		return
 	}
 	manifest := envoyManifest
 	if threeEPP {
@@ -98,12 +116,17 @@ func createEnvoy(nsName string, objects *[]string) *gexec.Session {
 	applyManifest(nsName, manifest, infraSubs, objects)
 	ginkgo.By("Applying shared Envoy Deployment and Service from " + sharedEnvoyManifest)
 	applyManifest(nsName, sharedEnvoyManifest, infraSubs, objects)
+}
 
+// forwardGateway forwards the gateway port on an existing cluster, where the
+// kind nodePort mapping is unavailable, and returns the session. It returns
+// nil on a suite-owned kind cluster.
+func forwardGateway(nsName string) *gexec.Session {
 	if k8sContext == "" {
 		return nil
 	}
 	//nolint:gosec // G204: fixed kubectl executable; ports, context and namespace are separate argv, without a shell
-	command := exec.Command("kubectl", "port-forward", "service/envoy",
+	command := exec.Command("kubectl", "port-forward", "service/"+gatewayKind,
 		strconv.Itoa(getGatewayPort())+":8081",
 		"--context="+k8sContext, "--namespace="+nsName)
 	portForwardSession, err := gexec.Start(command, ginkgo.GinkgoWriter, ginkgo.GinkgoWriter)
@@ -112,11 +135,11 @@ func createEnvoy(nsName string, objects *[]string) *gexec.Session {
 }
 
 // testWrapper wraps a group of specs with the setup and teardown they share:
-// the namespace, Envoy, and the Services/ServiceAccounts/RBAC the per-spec
+// the namespace, the gateway, and the Services/ServiceAccounts/RBAC the per-spec
 // workload binds to. It is used as a wrapper of the function passed to
 // ginkgo.When calls. Ginkgo hands an Ordered group to a single process
 // start-to-finish, so the group must carry the ginkgo.Ordered decorator both to
-// keep it on the process that set its Envoy up and to enable BeforeAll/AfterAll.
+// keep it on the process that set its gateway up and to enable BeforeAll/AfterAll.
 func testWrapper(test func()) func() {
 	var (
 		nsName           string
@@ -128,20 +151,23 @@ func testWrapper(test func()) func() {
 	)
 	return func() {
 		ginkgo.BeforeAll(func() {
-			nsName = getNamespace()
 			// The tracker outlives a spec whose AfterEach did not drain it (an
 			// interrupt, a failed delete, or the keepClusterOnFailure return
 			// below), and this group repeats the object names, so start from empty.
 			specWorkload = nil
+			nsName = nextGroupNamespace()
 			createdNameSpace = testutils.SetupNamespace(testConfig, nsName)
-			portForwardSession = createEnvoy(nsName, &envoyObjects)
+			createEnvoy(nsName, &envoyObjects)
 			createStableInfra(nsName, &stableInfraObjects)
+			podsInDeploymentsReady(nsName, envoyObjects)
+			portForwardSession = forwardGateway(nsName)
 		})
 
 		ginkgo.AfterEach(func() {
 			if ginkgo.CurrentSpecReport().Failed() {
 				// Dump the workload before the deletes below remove it.
 				testutils.DumpPodsAndLogs(testConfig, nsName, testutils.WithFullLogs())
+				dumpGWExtProcStats(nsName)
 				if keepClusterOnFailure {
 					return
 				}
@@ -208,21 +234,25 @@ func createCRDs() {
 }
 
 // createEndPointPickers creates each EPP's scheduling ConfigMap and Deployment
-// for the active topology and waits for the Deployments to become ready. The
-// single-EPP topology creates one EPP from eppConfig; the 3-EPP topology creates
-// one per role, each from its role config with a per-role ConfigMap.
-// It appends the created ids to specWorkload.
-func createEndPointPickers(nsName string) {
-	for _, e := range eppsToCreate() {
-		createOneEndPointPicker(nsName, e)
+// for the active topology without waiting for readiness, returning the created
+// object ids. The single-EPP topology creates one EPP from eppConfig; the 3-EPP
+// topology creates one per role, each from its role config with a per-role
+// ConfigMap. It appends the created ids to specWorkload.
+func createEndPointPickers(nsName string) []string {
+	epps := eppsToCreate()
+	created := make([]string, 0, len(epps))
+	for _, e := range epps {
+		created = append(created, createOneEndPointPicker(nsName, e)...)
 	}
+	return created
 }
 
-// createOneEndPointPicker creates a single EPP's ConfigMap and Deployment. In
-// the 3-EPP topology each role gets its own ConfigMap (epp-config-<role>) and the
-// shared Deployment's config volume is retargeted to it (see renameEPPConfigVolume),
-// so the three EPPs do not share one ConfigMap.
-func createOneEndPointPicker(nsName string, e roleEPP) {
+// createOneEndPointPicker creates a single EPP's ConfigMap and Deployment
+// without waiting for readiness, returning the created Deployment object ids.
+// In the 3-EPP topology each role gets its own ConfigMap (epp-config-<role>)
+// and the shared Deployment's config volume is retargeted to it (see
+// renameEPPConfigVolume), so the three EPPs do not share one ConfigMap.
+func createOneEndPointPicker(nsName string, e roleEPP) []string {
 	cmName := "epp-config"
 	if threeEPP {
 		cmName = "epp-config-" + e.role
@@ -236,7 +266,10 @@ func createOneEndPointPicker(nsName string, e roleEPP) {
 	if threeEPP {
 		docs = renameEPPConfigVolume(docs, cmName)
 	}
-	podsInDeploymentsReady(nsName, createTracked(nsName, docs, &specWorkload))
+	if gatewayKind == gatewayAgentgateway {
+		docs = disableEPPSecureServing(docs)
+	}
+	return createTracked(nsName, docs, &specWorkload)
 }
 
 // renameEPPConfigVolume retargets the EPP Deployment's config volume, volume
@@ -256,6 +289,22 @@ func renameEPPConfigVolume(docs []string, cmName string) []string {
 	}
 	gomega.Expect(matches).To(gomega.Equal(3),
 		"expected 3 %q references (volume, volumeMount, configMap) in the EPP Deployment; the shared manifest format may have changed", oldRef)
+	return out
+}
+
+// disableEPPSecureServing adds --secure-serving=false to the EPP args:
+// agentgateway speaks plaintext gRPC to the EPP. The match count is asserted
+// for the same reason as in renameEPPConfigVolume.
+func disableEPPSecureServing(docs []string) []string {
+	const anchor = "        - --allow-experimental-plugins=true\n"
+	out := make([]string, len(docs))
+	matches := 0
+	for i, d := range docs {
+		matches += strings.Count(d, anchor)
+		out[i] = strings.ReplaceAll(d, anchor, anchor+"        - --secure-serving=false\n")
+	}
+	gomega.Expect(matches).To(gomega.Equal(1),
+		"expected 1 %q arg in the EPP Deployment; the shared manifest format may have changed", anchor)
 	return out
 }
 
@@ -305,10 +354,10 @@ func deletePoolIfExists(nsName, name string) {
 }
 
 // createModelServers deploys the vLLM encode/prefill/decode workers from the
-// coordinator-epd kustomize environment with the given per-type replica counts and
-// waits for their Deployments to be ready. It appends the created ids to
-// specWorkload.
-func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int) {
+// coordinator-epd kustomize environment with the given per-type replica counts
+// without waiting for readiness, returning the created object ids. It appends
+// the created ids to specWorkload.
+func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int) []string {
 	subs := allSubstitutions(nsName)
 	subs["${VLLM_REPLICA_COUNT_E}"] = strconv.Itoa(encodeReplicas)
 	subs["${VLLM_REPLICA_COUNT_P}"] = strconv.Itoa(prefillReplicas)
@@ -318,17 +367,18 @@ func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeRe
 	docs = e2eutil.SubstituteMany(docs, subs)
 	docs = e2eutil.RemoveEmptyArgs(docs)
 	docs = e2eutil.RemoveEmptyLabels(docs)
-	podsInDeploymentsReady(nsName, createTracked(nsName, docs, &specWorkload))
+	return createTracked(nsName, docs, &specWorkload)
 }
 
 // createCoordinator builds the coordinator ConfigMap from the given pipeline
-// config, deploys the coordinator Deployment, and waits for readiness. It
-// appends the created ids to specWorkload.
-func createCoordinator(nsName, config string) {
+// config and deploys the coordinator Deployment without waiting for readiness,
+// returning the created object ids. It appends the created ids to specWorkload.
+func createCoordinator(nsName, config string) []string {
 	coordinatorYAML := e2eutil.SubstituteMany([]string{config}, map[string]string{
 		"${NAMESPACE}":        nsName,
 		"${RENDER_NAMESPACE}": baseNsName,
 		"${VLLM_RENDER_PORT}": vllmRenderPort,
+		"${GATEWAY_SERVICE}":  gatewayKind,
 	})[0]
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -348,11 +398,10 @@ func createCoordinator(nsName, config string) {
 	docs = e2eutil.SubstituteMany(docs, coordinatorSubstitutions())
 	docs = e2eutil.RemoveEmptyArgs(docs)
 
-	podsInDeploymentsReady(nsName, createTracked(nsName, docs, &specWorkload))
-	waitForCoordinatorReady()
+	return createTracked(nsName, docs, &specWorkload)
 }
 
-// waitForCoordinatorReady polls /readyz through Envoy until it returns 200,
+// waitForCoordinatorReady polls /readyz through the gateway until it returns 200,
 // confirming the freshly recreated coordinator pod is reachable through the
 // gateway before the test sends its request. The gateway Service outlives the
 // coordinator Deployment (see createStableInfra), so this waits only for the
@@ -361,14 +410,67 @@ func createCoordinator(nsName, config string) {
 func waitForCoordinatorReady() {
 	ginkgo.By("Waiting for coordinator to be reachable via gateway")
 	gomega.Eventually(func() bool {
-		return pollReady(gatewayBaseURL() + "/readyz")
+		return pollReady(gatewayBaseURL()+"/readyz", nil)
 	}, readyTimeout, defaultInterval).Should(gomega.BeTrue(), "coordinator should be reachable via gateway within the ready timeout")
 }
 
-// pollReady reports whether a GET on url returns HTTP 200 within the client timeout.
-func pollReady(url string) bool {
+// waitForPhaseRoutesReady polls a model server's /health through each phase
+// route until it returns 200. Those routes run ext_proc against the EPP, which
+// the coordinator's /readyz route skips, so a Deployment-ready EPP can still
+// fail a phase call while the gateway's ext_proc stream or the EPP's datastore is
+// not yet usable. A bodyless GET makes the EPP pick a random pool endpoint.
+func waitForPhaseRoutesReady() {
+	ginkgo.By("Waiting for each phase route to reach a model server through the EPP")
+	for _, phase := range []string{gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode} {
+		header := http.Header{reqcommon.EPPProfileHeaderKey: []string{phase}}
+		gomega.Eventually(func() bool {
+			return pollReady(gatewayBaseURL()+"/health", header)
+		}, readyTimeout, defaultInterval).Should(gomega.BeTrue(),
+			"%s route should reach a model server through the EPP within the ready timeout", phase)
+	}
+}
+
+// dumpGWExtProcStats prints the gateway's ext_proc filter and EPP cluster stats
+// (stream failures, connect failures, healthy members). Envoy answers a failed
+// ext_proc call with an empty 500 that no EPP or access log line explains, so
+// these counters are what separate an unhealthy EPP from a failed connect or a
+// reset stream. agentgateway has no equivalent ext_proc counters, so it only
+// logs that none are available.
+func dumpGWExtProcStats(nsName string) {
+	if gatewayKind == gatewayAgentgateway {
+		ginkgo.GinkgoWriter.Printf("ext_proc stats are not available for %s\n", gatewayKind)
+		return
+	}
+	ctx, cancel := context.WithTimeout(testConfig.Context, 10*time.Second)
+	defer cancel()
+	pods, err := testConfig.KubeCli.CoreV1().Pods(nsName).List(ctx, metav1.ListOptions{LabelSelector: "app=envoy"})
+	if err != nil {
+		ginkgo.GinkgoWriter.Printf("Failed to list Envoy pods: %v\n", err)
+		return
+	}
+	for i := range pods.Items {
+		name := pods.Items[i].Name
+		out, err := testConfig.KubeCli.CoreV1().Pods(nsName).
+			ProxyGet("http", name, "19001", "/stats/prometheus", map[string]string{"filter": "ext_proc"}).
+			DoRaw(ctx)
+		if err != nil {
+			ginkgo.GinkgoWriter.Printf("Failed to fetch Envoy stats from %s: %v\n", name, err)
+			continue
+		}
+		ginkgo.GinkgoWriter.Printf("--- Envoy ext_proc stats: %s ---\n%s\n", name, out)
+	}
+}
+
+// pollReady reports whether a GET on url with the given headers returns HTTP 200
+// within the client timeout.
+func pollReady(url string, header http.Header) bool {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	req.Header = header
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -391,37 +493,42 @@ func createEPPConfigMap(nsName, name, content string) {
 }
 
 // applyManifest reads a manifest, substitutes vars, and creates the objects in
-// nsName, appending their ids to objects (see createTracked). It does not strip empty args: the manifests it applies (Envoy, the
-// EPP's Deployment/RBAC/ServiceAccount/Service) carry no empty
-// ${VLLM_EXTRA_ARGS_*} placeholders, and rbac.yaml's core API group ("") is a
-// legitimate `- ""` that RemoveEmptyArgs would wrongly drop. The vLLM workers,
-// which do need arg stripping, go through createModelServers instead.
+// nsName, appending their ids to objects (see createTracked). It does not
+// strip empty args: the manifests it applies (the gateway, the EPP's
+// Deployment/RBAC/ServiceAccount/Service) carry no empty ${VLLM_EXTRA_ARGS_*}
+// placeholders, and rbac.yaml's core API group ("") is a legitimate `- ""`
+// that RemoveEmptyArgs would wrongly drop. The vLLM workers, which do need arg
+// stripping, go through createModelServers instead.
 func applyManifest(nsName, path string, subs map[string]string, objects *[]string) {
 	docs := testutils.ReadYaml(path)
 	docs = e2eutil.SubstituteMany(docs, subs)
 	createTracked(nsName, docs, objects)
 }
 
-// createTracked creates docs in nsName and waits for them like
-// testutils.CreateObjsFromYaml, but appends each object's id to objects as soon
-// as the object exists, before its readiness wait. A failure partway through
-// then still leaves the already-created ids tracked for deletion, which matters
-// because the namespace delete does not cover objects when the suite did not
-// create the namespace. It returns the ids of docs.
+// createTracked decodes docs, applies fastDeploymentOverrides to each object,
+// creates them in nsName without waiting for Deployment readiness, and appends
+// each object's id to objects as soon as it exists. A failure partway through
+// still leaves the already-created ids tracked for deletion, which matters when
+// the suite did not create the namespace. Callers wait for Deployment readiness
+// via podsInDeploymentsReady.
 func createTracked(nsName string, docs []string, objects *[]string) []string {
 	objs := testutils.CreateUnstructuredObjs(testConfig, docs)
+	overrides := fastDeploymentOverrides()
+	for _, obj := range objs {
+		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
+			"applying deployment overrides to %s/%s", obj.GetKind(), obj.GetName())
+	}
 	return testutils.CreateObjsWithVerifier(testConfig, objs, nsName, func(kind string, clientObj client.Object) {
 		*objects = append(*objects, kind+"/"+clientObj.GetName())
-		testutils.VerifyObj(testConfig, kind, clientObj)
 	})
 }
 
 // createStableInfra creates the coordinator and EPP Services, ServiceAccounts,
-// and RoleBindings the group's specs bind to. Envoy fronts the Services via
-// STRICT_DNS clusters and outlives the per-spec workload; recreating a Service
-// each spec would rotate its ClusterIP and force Envoy to re-resolve, so only
-// the Deployments behind them churn per spec. It appends to objects as it goes
-// (see createTracked).
+// and RoleBindings the group's specs bind to. The gateway reaches the Services
+// by DNS name (Envoy via STRICT_DNS clusters) and outlives the per-spec workload;
+// recreating a Service each spec would rotate its ClusterIP and force the gateway
+// to re-resolve, so only the Deployments behind them churn per spec. It appends
+// to objects as it goes (see createTracked).
 func createStableInfra(nsName string, objects *[]string) {
 	docs := e2eutil.FilterKinds(coordinatorComponentDocs(), "ConfigMap", "Deployment")
 	docs = e2eutil.SubstituteMany(docs, coordinatorSubstitutions())
@@ -464,7 +571,7 @@ func allSubstitutions(nsName string) map[string]string {
 	// needs twice ~97k tokens of context, past the raised --max-model-len, and it
 	// also requires the output limit to reach the prompt length, which the specs'
 	// max_tokens does not. No assertion here reads response content.
-	vllmArgs := testutils.VLLMExtraArgs("--max-model-len=131072")
+	vllmArgs := testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg)
 	// ${EPP_NAME} is the zmq endpoint the decode workers publish KV events to. In
 	// the 3-EPP topology that is the decode EPP's Service.
 	workerEPPName := eppName

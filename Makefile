@@ -33,13 +33,21 @@ SIDECAR_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(SIDECAR_IMAGE_NAME)
 SIDECAR_TAG ?= dev
 export SIDECAR_IMAGE ?= $(SIDECAR_IMAGE_TAG_BASE):$(SIDECAR_TAG)
 
-VLLM_SIMULATOR_TAG ?= v1.0.0
+VLLM_SIMULATOR_TAG ?= v1.2.0
 VLLM_SIMULATOR_TAG_BASE ?= $(IMAGE_REGISTRY)/$(VLLM_SIMULATOR_IMAGE_NAME)
 export VLLM_IMAGE ?= $(VLLM_SIMULATOR_TAG_BASE):$(VLLM_SIMULATOR_TAG)
 
 # CPU-only vLLM image that exposes `vllm launch render` for the token-producer
-# plugin's HTTP backend.
-export VLLM_RENDER_IMAGE ?= vllm/vllm-openai-cpu:v0.21.0
+# plugin's HTTP backend. The dev renderer manifest overrides the image's command
+# with that CLI, so this image cannot be swapped for the simulator there. The
+# e2e suites render through the simulator instead and override this per target.
+# The tag must serve every render route the plugin calls, including
+# /v1/messages/render and /v1/responses/render; tags below v0.30.0 answer 404
+# there and the plugin falls back to the deprecated chat-completions
+# conversion. v0.32.0 serves the routes but cannot run model inference on a
+# Triton-less CPU build (vllm-project/vllm#61131), so it is not usable for the
+# serving manifests that share this tag.
+export VLLM_RENDER_IMAGE ?= vllm/vllm-openai-cpu:v0.31.0
 export VLLM_RENDER_PORT ?= 8082
 export VLLM_RENDER_URL ?= http://vllm-render:$(VLLM_RENDER_PORT)
 
@@ -64,7 +72,7 @@ GIT_COMMIT_SHA ?= $(shell git rev-parse HEAD 2>/dev/null)
 # Match only root-level release tags (v[0-9]*) so submodule tags don't leak into image versions.
 ROOT_RELEASE_TAG_MATCH ?= v[0-9]*
 BUILD_REF ?= $(shell git describe --tags --match '$(ROOT_RELEASE_TAG_MATCH)' --abbrev=0 2>/dev/null)
-LATENCY_PREDICTOR_TAG ?= $(or $(EXTRA_TAG),$(BUILD_REF),latest)
+LATENCY_PREDICTOR_TAG ?= v1.1.0
 
 # Host directories for Go module and build caches, bind-mounted into the builder container.
 GO_MOD_CACHE_VOL ?= $(HOME)/.cache/llm-d-gomodcache
@@ -174,7 +182,12 @@ sidecar_TEST_PACKAGES = ./pkg/sidecar/...
 # block (epp+sidecar only); CI's baseline cache unions all coverage/*.out, so
 # framework enters the CI baseline once this is on main. The PR run reports
 # coverage/framework.out as a new component.
-framework_TEST_PACKAGES = ./test/framework/...
+# The EPP harness is excluded: it is envtest-driven and exercised (though not
+# measured) by make test-integration-hermetic, so unit coverage would report 0%.
+framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE '/test/framework/epp/harness($$|/)' | tr '\n' ' ')
+# Separate from framework so the mostly Ginkgo-driven package does not move
+# that component's coverage.
+testutils_TEST_PACKAGES = ./test/utils/...
 
 # Internal variables for generic targets
 epp_IMAGE = $(EPP_IMAGE)
@@ -225,7 +238,17 @@ check-latest-tags-strict: ## Check ':latest' image tags in YAML (strict; fails o
 
 .PHONY: presubmit
 presubmit: LINT_NEW_ONLY=true
-presubmit: git-branch-check signed-commits-check go-mod-check format lint lint-security vulncheck check-latest-tags-strict verify-boilerplate
+presubmit: git-branch-check signed-commits-check go-mod-check format lint lint-security vulncheck check-latest-tags-strict verify-boilerplate verify-telemetry verify-review-playbook
+
+.PHONY: update-telemetry verify-telemetry test-telemetry
+update-telemetry: image-build-builder ## Generate trace attributes, spans, scheduler metrics, and catalogs.
+	$(BUILDER_RUN) 'bash hack/telemetry.sh update'
+
+verify-telemetry: image-build-builder ## Check the telemetry registry and generated files.
+	$(BUILDER_RUN) 'bash hack/telemetry.sh verify'
+
+test-telemetry: image-build-builder ## Test telemetry generation and drift detection.
+	$(BUILDER_RUN) 'bash hack/test-telemetry.sh && go test ./pkg/common/observability/semconv ./pkg/epp/scheduling ./pkg/epp/metrics'
 
 .PHONY: git-branch-check
 git-branch-check:
@@ -250,6 +273,10 @@ go-mod-check: image-build-builder
 .PHONY: tidy
 tidy:
 	go mod tidy
+
+.PHONY: mod-download
+mod-download: image-build-builder ## Download every module in the build list into the module cache
+	$(BUILDER_RUN) 'go mod download'
 
 .PHONY: clean
 clean: ## Clean build artifacts, tools and caches
@@ -279,13 +306,13 @@ lint-security: image-build-builder ## Run security linters and write gosec.sarif
 test: test-unit test-e2e ## Run all tests (unit and e2e)
 
 .PHONY: test-unit
-test-unit: test-unit-epp test-unit-sidecar test-unit-framework ## Run unit tests
+test-unit: test-unit-epp test-unit-sidecar test-unit-framework test-unit-testutils ## Run unit tests
 
 .PHONY: test-unit-%
 test-unit-%: image-build-builder
 	@mkdir -p $(COVERAGE_DIR)
 	@printf "\033[33;1m==== Running $* Unit Tests ====\033[0m\n"
-	$(BUILDER_RUN) "go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES)"
+	$(BUILDER_RUN) "go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES) && sed -i -E '/(\\.pb\\.go|\\/zz_generated[^/]*\\.go):/d' $(COVERAGE_DIR)/$*.out"
 	$(BUILDER_RUN) 'go tool cover -func=$(COVERAGE_DIR)/$*.out | tail -1'
 
 .PHONY: test-filter
@@ -317,6 +344,10 @@ test-integration-hermetic: image-build-builder ## Run hermetic integration tests
 	$(BUILDER_RUN) 'go tool cover -func=$(COVERAGE_DIR)/integration-hermetic.out | tail -1'
 
 
+# The simulator serves every /render route the token-producer plugin calls, so
+# the e2e suites render through it and no real-vLLM image is pulled or loaded.
+# Set on the target so image-pull inherits it.
+test-e2e-run: export VLLM_RENDER_IMAGE = $(VLLM_IMAGE)
 .PHONY: test-e2e-run
 test-e2e-run: image-pull ## Ensure images are present, then run e2e tests
 	@printf "\033[33;1m==== Running End to End Tests ====\033[0m\n"
@@ -336,9 +367,9 @@ bench-tokenizer: image-build-builder ## Run tokenizer + scorer benchmark (requir
 	$(BUILDER_RUN_CLUSTER) 'go test -bench=. -benchmem -count=5 -timeout=5m ./test/profiling/tokenizerbench/'
 
 .PHONY: bench-smoke
-bench-smoke: image-build-builder ## Smoke-run the flowcontrol benchmarks once (-benchtime=1x) to catch runtime rot
+bench-smoke: image-build-builder ## Smoke-run the flowcontrol benchmarks once (-race -short -benchtime=1x) to catch runtime rot
 	@printf "\033[33;1m==== Running Flow Control Benchmark Smoke ====\033[0m\n"
-	$(BUILDER_RUN) 'go test -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/flowcontrol/benchmark/...'
+	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/flowcontrol/benchmark/...'
 
 .PHONY: post-deploy-test
 post-deploy-test: ## Run post deployment tests
@@ -352,6 +383,10 @@ verify-manifests: kubectl-validate ## Validate deployment manifests.
 .PHONY: verify-boilerplate
 verify-boilerplate: ## Check that .go and .sh files carry a copyright notice.
 	hack/copyright.sh verify
+
+.PHONY: verify-review-playbook
+verify-review-playbook: image-build-builder ## Check that docs/review/ is valid and docs/review_playbook.md is in sync.
+	$(BUILDER_RUN) 'python3 hack/render_playbook.py --check'
 
 ##@ Helm
 

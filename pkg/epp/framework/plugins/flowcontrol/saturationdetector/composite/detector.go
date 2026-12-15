@@ -130,10 +130,11 @@ func MaxSaturationDetectorFactory(
 // themselves plugins in the configuration, so the framework already validates and orders their
 // data dependencies directly; re-declaring the union here would additionally subject those keys
 // to the data graph's layer-order check, which places a plugin implementing no scheduling or
-// requestcontrol interface before every producer and rejects the configuration.
+// requesthandling interface before every producer and rejects the configuration.
 var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ flowcontrol.PeerDemandConsumer         = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -178,6 +179,16 @@ func (d *detector) TypedName() fwkplugin.TypedName {
 	return d.typedName
 }
 
+// ChildDetectors returns the child detectors. A caller that reads endpoint
+// attributes on behalf of this detector forwards each child's Consumes
+// declarations. This plugin does not implement ConsumerPlugin, so those
+// declarations are not visible on it.
+func (d *detector) ChildDetectors() []flowcontrol.SaturationDetector {
+	children := make([]flowcontrol.SaturationDetector, len(d.children))
+	copy(children, d.children)
+	return children
+}
+
 // Saturation returns the maximum saturation reported by the child detectors for the given
 // candidate endpoints, so the pool gates as saturated when any single signal is exhausted.
 // Each child's value is also exported through the per-detector saturation gauge, labeled by
@@ -214,6 +225,15 @@ func (d *detector) ReserveDispatch(requestID string) bool {
 		}
 	}
 	return reserved
+}
+
+// SetPeerDemand forwards the peer view to every child that reads it, for the same reason ReserveDispatch forwards.
+func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
+	for _, child := range d.children {
+		if consumer, ok := child.(flowcontrol.PeerDemandConsumer); ok {
+			consumer.SetPeerDemand(peers)
+		}
+	}
 }
 
 // ReleaseDispatch forwards the release to every child that tracks reservations.

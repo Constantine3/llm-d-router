@@ -30,7 +30,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/utils/clock"
 
-	"github.com/llm-d/llm-d-router/pkg/common/hosting"
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
@@ -69,9 +69,12 @@ var ErrProcessorBusy = errors.New("processor is busy")
 // To ensure correctness and high performance, the processor uses a single-goroutine, actor-based model. The main run
 // loop is the sole writer for all state-mutating operations. This makes complex transactions (like capacity checks)
 // inherently atomic without coarse-grained locks.
+// TODO(v1.1.0-hosting): Processor.hosted and Processor.cleanupDone fields, NewProcessor sets
+// hosted (v1.0.0-blis.7 pkg/epp/flowcontrol/controller/internal/processor.go:33,74,117,164).
+// Restore pkg/epp/flowcontrol/controller/internal/processor_hosted.go (waitForCleanup) from
+// v1.0.0-blis.7 with them; it is removed on this base because it needs cleanupDone.
 type Processor struct {
 	poolName             string
-	hosted               bool
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
@@ -110,11 +113,14 @@ type Processor struct {
 	// Only accessed from the Run goroutine, so it needs no synchronization.
 	order []int
 
+	// drain estimates per-band and global contended drain intervals to project Retry-After hints on
+	// queue-capacity rejections. Only accessed from the Run goroutine.
+	drain *drainEstimator
+
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
 	shutdownOnce   sync.Once
-	cleanupDone    atomic.Bool // set as the cleanup sweep returns; see waitForCleanup
 
 	// dropCounts accumulates non-dispatched request outcomes between periodic summary flushes.
 	// Written by both the main Run goroutine (enqueue, shutdown) and the runCleanupSweep goroutine (sweep),
@@ -161,9 +167,9 @@ func NewProcessor(
 		cleanupSweepInterval: cleanupSweepInterval,
 		logger:               logger,
 		lifecycleCtx:         ctx,
-		hosted:               hosting.From(ctx).Hosted(),
 		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
 		reclamation:          reclamation,
+		drain:                newDrainEstimator(),
 	}
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
@@ -233,9 +239,11 @@ func (p *Processor) Run(ctx context.Context) {
 	p.logger.V(logutil.DEFAULT).Info("Processor run loop starting.")
 	defer p.logger.V(logutil.DEFAULT).Info("Processor run loop stopped.")
 
-	rt := hosting.From(ctx)
 	p.wg.Add(1)
-	rt.Go(func() { p.runCleanupSweep(ctx) })
+	// TODO(v1.1.0-hosting): rt.Go for the sweep, rt.Park before the select, p.waitForCleanup(rt) for
+	// both p.wg.Wait calls in Run (v1.0.0-blis.7
+	// pkg/epp/flowcontrol/controller/internal/processor.go:236-238,265-268,272,277).
+	go p.runCleanupSweep(ctx)
 
 	// Create a ticker for periodic dispatch attempts to avoid tight loops
 	dispatchTicker := p.clock.NewTicker(time.Millisecond)
@@ -262,19 +270,15 @@ func (p *Processor) Run(ctx context.Context) {
 	//  4. Priority Band Updates: Applies control-plane priority band topology changes.
 	//  5. Registry GC: Periodically garbage-collects idle flows and priority bands.
 	for {
-		rt.Park(func() bool {
-			return ctx.Err() != nil || len(p.enqueueChan) > 0 || len(dispatchTicker.C()) > 0 ||
-				len(priorityBandUpdateCh) > 0 || len(gcCh) > 0
-		})
 		select {
 		case <-ctx.Done():
 			p.shutdown()
-			p.waitForCleanup(rt)
+			p.wg.Wait()
 			return
 		case item, ok := <-p.enqueueChan:
 			if !ok { // Should not happen in practice, but is a clean shutdown signal.
 				p.shutdown()
-				p.waitForCleanup(rt)
+				p.wg.Wait()
 				return
 			}
 			// This is a safeguard against logic errors in the distributor.
@@ -297,20 +301,26 @@ func (p *Processor) Run(ctx context.Context) {
 // enqueue processes an item received from the enqueueChan.
 // It handles capacity checks, checks for external finalization, and either admits the item to a queue or rejects it.
 func (p *Processor) enqueue(item *FlowItem) {
+	queued := false
+	defer func() {
+		if !queued {
+			item.ReleaseRequestBody()
+		}
+	}()
 
 	req := item.OriginalRequest()
 	key := req.FlowKey()
 	priorityStr := strconv.Itoa(key.Priority)
 	outcome := item.FinalState()
 
-	startTime := time.Now()
+	startTime := p.clock.Now()
 
 	defer func() {
 		outcomeStr := "NotYetFinalized"
 		if fs := item.FinalState(); fs != nil {
 			outcomeStr = fs.Outcome.String()
 		}
-		metrics.RecordFlowControlRequestEnqueueDuration(key.ID, priorityStr, outcomeStr, time.Since(startTime))
+		metrics.RecordFlowControlRequestEnqueueDuration(key.ID, priorityStr, outcomeStr, p.clock.Since(startTime))
 	}()
 
 	// --- Optimistic External Finalization Check ---
@@ -344,7 +354,8 @@ func (p *Processor) enqueue(item *FlowItem) {
 
 	// --- Capacity Check ---
 	// This check is safe because it is performed by the single-writer Run goroutine.
-	ok, stats, err := p.hasCapacity(key.Priority, req.ByteSize())
+	flowQueue := managedQ.FlowQueueAccessor()
+	ok, flowLimit, stats, err := p.hasCapacity(flowQueue, req.ByteSize())
 	if err != nil {
 		finalErr := fmt.Errorf("configuration error: failed to read capacity for priority %d: %v", key.Priority, err)
 		p.logger.Error(finalErr, "Rejecting request, capacity lookup failed", "flowKey", key, "requestID", req.ID())
@@ -364,13 +375,25 @@ func (p *Processor) enqueue(item *FlowItem) {
 			p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, types.ErrNoEndpoints))
 			return
 		}
+		var (
+			rejectErr error
+			hint      time.Duration
+		)
+		if flowLimit {
+			rejectErr = fmt.Errorf("%w: %w", types.ErrQueueAtCapacity, types.ErrFlowAtCapacity)
+		} else {
+			hint = p.drain.retryAfterHint(stats, key.Priority, req.ByteSize(), p.clock.Now())
+			rejectErr = &types.QueueCapacityError{RetryAfterHint: hint}
+		}
 		p.logger.V(logutil.DEBUG).Info("Rejecting request, queue at capacity",
-			"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(),
+			"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(), "flowAtLimit", flowLimit,
+			"retryAfterHint", hint,
+			"maxRequestsPerFlow", stats.MaxRequestsPerFlow, "maxBytesPerFlow", stats.MaxBytesPerFlow,
 			"bandLen", stats.Band.Len, "bandCapacityRequests", stats.Band.CapacityRequests,
 			"bandByteSize", stats.Band.ByteSize, "bandCapacityBytes", stats.Band.CapacityBytes,
 			"totalLen", stats.Global.Len, "totalCapacityRequests", stats.Global.CapacityRequests,
 			"totalByteSize", stats.Global.ByteSize, "totalCapacityBytes", stats.Global.CapacityBytes)
-		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, types.ErrQueueAtCapacity))
+		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, rejectErr))
 		return
 	}
 
@@ -383,34 +406,53 @@ func (p *Processor) enqueue(item *FlowItem) {
 		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, finalErr))
 		return
 	}
+	queued = true
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
 
-// hasCapacity checks if the global limits and the specific priority band have enough capacity.
+// hasCapacity checks the global, priority-band, and per-flow queue limits.
 // This check reflects actual resource utilization, including "zombie" items (finalized but unswept), to prevent
 // physical resource overcommitment.
+// flowLimit reports that the flow's own per-flow limit is the only limit refusing the item.
 // A non-nil error means the capacity could not be read (the priority band is not configured), not that capacity is
 // exhausted.
-func (p *Processor) hasCapacity(priority int, itemByteSize uint64) (bool, contracts.CapacitySnapshot, error) {
-	snapshot, err := p.registry.CapacitySnapshot(priority)
+func (p *Processor) hasCapacity(flowQueue flowcontrol.FlowQueueAccessor, itemByteSize uint64) (ok, flowLimit bool, snapshot contracts.CapacitySnapshot, err error) {
+	snapshot, err = p.registry.CapacitySnapshot(flowQueue.FlowKey().Priority)
 	if err != nil {
-		return false, snapshot, err
+		return false, false, snapshot, err
 	}
 	global, band := snapshot.Global, snapshot.Band
 	if global.CapacityBytes > 0 && global.ByteSize+itemByteSize > global.CapacityBytes {
-		return false, snapshot, nil
+		return false, false, snapshot, nil
 	}
 	if global.CapacityRequests > 0 && global.Len+1 > global.CapacityRequests {
-		return false, snapshot, nil
+		return false, false, snapshot, nil
 	}
 	if band.CapacityBytes > 0 && band.ByteSize+itemByteSize > band.CapacityBytes {
-		return false, snapshot, nil
+		return false, false, snapshot, nil
 	}
 	if band.CapacityRequests > 0 && band.Len+1 > band.CapacityRequests {
-		return false, snapshot, nil
+		return false, false, snapshot, nil
 	}
-	return true, snapshot, nil
+	// Read the flow's occupancy once: only Run adds items, but the cleanup sweep can remove finalized ones concurrently,
+	// and the reported reason must match this decision.
+	flowLimit = flowAtLimit(snapshot, flowQueue, itemByteSize)
+	return !flowLimit, flowLimit, snapshot, nil
+}
+
+// flowAtLimit reports whether admitting an item of itemByteSize would exceed the flow's own per-flow request or byte
+// limit.
+func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.FlowQueueAccessor, itemByteSize uint64) bool {
+	if snapshot.MaxRequestsPerFlow > 0 && clamp.Uint64(flowQueue.Len()) >= snapshot.MaxRequestsPerFlow {
+		return true
+	}
+	if limit := snapshot.MaxBytesPerFlow; limit > 0 {
+		used := flowQueue.ByteSize()
+		// Subtract from the limit to avoid overflowing on an oversized request.
+		return used > limit || itemByteSize > limit-used
+	}
+	return false
 }
 
 // recordCapacityUtilization emits occupancy/effective-capacity ratio gauges per priority band (aggregated over every
@@ -466,9 +508,9 @@ func (p *Processor) recordCapacityUtilization() {
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
 func (p *Processor) dispatchCycle(ctx context.Context) bool {
-	dispatchCycleStart := time.Now()
+	dispatchCycleStart := p.clock.Now()
 	defer func() {
-		metrics.RecordFlowControlDispatchCycleDuration(time.Since(dispatchCycleStart))
+		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
 
 	pool := p.endpointCandidates.Locate(ctx, nil)
@@ -496,6 +538,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		if len(part.endpoints) == 0 {
 			metrics.DeleteFlowControlPoolSaturation(p.poolName, part.name)
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
+			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
 			continue
 		}
@@ -510,6 +553,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	} else {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
+		metrics.DeleteFlowControlDetectorCapacityStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
 	}
 
@@ -519,6 +563,9 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	p.recordCapacityUtilization()
 
 	priorities := p.registry.AllOrderedPriorityLevels()
+	defer func() {
+		p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
 
@@ -565,10 +612,16 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 
 		// --- Dispatch ---
 		req := item.OriginalRequest()
-		if err := p.dispatchItem(item); err != nil {
+		dispatched, err := p.dispatchItem(item)
+		if err != nil {
 			p.logger.Error(err, "Failed to dispatch item, skipping priority band for this cycle",
 				"flowKey", req.FlowKey(), "requestID", req.ID())
 			continue // Continue to the next band to maximize work conservation.
+		}
+		if !dispatched {
+			// The band may still hold live items. End the cycle so the next one re-selects from it
+			// before any lower-ranked band is offered the slot.
+			return false
 		}
 		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
 		return true
@@ -671,49 +724,58 @@ func (p *Processor) selectItem(
 }
 
 // dispatchItem handles the final steps of dispatching an item: removing it from the queue and finalizing its outcome.
-func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) error {
+// It reports whether the item was actually dispatched.
+func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, error) {
 	req := itemAcc.OriginalRequest()
 	key := req.FlowKey()
 	managedQ, err := p.registry.ManagedQueue(key)
 	if err != nil {
-		return fmt.Errorf("failed to get ManagedQueue for flow %s: %w", key, err)
+		return false, fmt.Errorf("failed to get ManagedQueue for flow %s: %w", key, err)
 	}
 
 	removedItemAcc, err := managedQ.Remove(itemAcc.Handle())
 	if err != nil {
 		// This happens benignly if the item was already removed by the cleanup sweep loop.
-		// We log it at a low level for visibility but return nil so the dispatch cycle proceeds.
+		// We log it at a low level for visibility and report non-dispatch so the cycle ends without recording a dispatch.
 		p.logger.V(logutil.DEBUG).Info("Failed to remove item during dispatch (likely already finalized and swept).",
 			"flowKey", key, "requestID", req.ID(), "err", err)
-		return nil
+		return false, nil
 	}
 
 	removedItem, ok := removedItemAcc.(*FlowItem)
 	if !ok {
 		// Nothing to finalize on an unknown type; surface the error so the cycle moves to the next band.
-		return fmt.Errorf("internal error: item %q for flow %s has unexpected type %T", req.ID(), key, removedItemAcc)
+		return false, fmt.Errorf("internal error: item %q for flow %s has unexpected type %T", req.ID(), key, removedItemAcc)
 	}
+	defer removedItem.ReleaseRequestBody()
 	// The request can be finalized asynchronously while it is being removed. Do not create a
 	// reservation for work that will not proceed past flow control.
-	if removedItem.FinalState() != nil {
-		return nil
+	if finalState := removedItem.FinalState(); finalState != nil {
+		p.recordDrop(finalState.Outcome)
+		return false, nil
 	}
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
 	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
 	removedItem.FinalizeWithError(nil)
-	if reserved && removedItem.FinalState().Outcome != types.QueueOutcomeDispatched {
-		reservationTracker.ReleaseDispatch(req.ID())
+	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {
+		if reserved {
+			reservationTracker.ReleaseDispatch(req.ID())
+		}
+		p.recordDrop(outcome)
+		return false, nil
 	}
-	return nil
+	p.drain.recordDispatch(key.Priority, p.clock.Now())
+	return true, nil
 }
 
 // runCleanupSweep starts a background goroutine that periodically scans all queues for externally finalized items
 // ("zombie" items) and removes them in batches.
+// TODO(v1.1.0-hosting): defer p.cleanupDone.Store(true) and rt.Park before the select
+// (v1.0.0-blis.7 pkg/epp/flowcontrol/controller/internal/processor.go:716,725,727).
 func (p *Processor) runCleanupSweep(ctx context.Context) {
 	defer p.wg.Done()
-	defer p.cleanupDone.Store(true)
 	logger := p.logger.WithName("runCleanupSweep")
 	defer utilruntime.HandleCrashWithLogger(logger)
 	logger.V(logutil.DEFAULT).Info("Cleanup sweep goroutine starting.")
@@ -722,9 +784,7 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 	ticker := p.clock.NewTicker(p.cleanupSweepInterval)
 	defer ticker.Stop()
 
-	rt := hosting.From(ctx)
 	for {
-		rt.Park(func() bool { return ctx.Err() != nil || len(ticker.C()) > 0 })
 		select {
 		case <-ctx.Done():
 			return
@@ -771,8 +831,11 @@ func (p *Processor) sweepFinalizedItems() {
 		removedItems := managedQ.Cleanup(predicate)
 		if len(removedItems) > 0 {
 			for _, itemAcc := range removedItems {
-				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil && fi.FinalState() != nil {
-					p.recordDrop(fi.FinalState().Outcome)
+				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
+					fi.ReleaseRequestBody()
+					if fi.FinalState() != nil {
+						p.recordDrop(fi.FinalState().Outcome)
+					}
 				}
 			}
 			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",
@@ -835,6 +898,7 @@ func (p *Processor) shutdown() {
 				}
 				// Finalize buffered items.
 				p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, types.ErrFlowControllerNotRunning))
+				item.ReleaseRequestBody()
 			default:
 				break DrainLoop
 			}
@@ -863,6 +927,7 @@ func (p *Processor) evictAll() {
 
 			// The per-request log is emitted by EnqueueAndWait when it unblocks.
 			p.finalizeAndRecordDrop(item, errShutdown)
+			item.ReleaseRequestBody()
 		}
 	}
 	p.processAllQueuesConcurrently("evictAll", processFn)
@@ -902,6 +967,8 @@ func (p *Processor) flushDropSummary() {
 
 // processAllQueuesConcurrently iterates over all queues in all priority bands and executes the given
 // `processFn` for each queue using a dynamically sized worker pool.
+// TODO(v1.1.0-hosting): when p.hosted, process the queues inline in iteration order (v1.0.0-blis.7
+// pkg/epp/flowcontrol/controller/internal/processor.go:948-955).
 func (p *Processor) processAllQueuesConcurrently(
 	ctxName string,
 	processFn func(mq contracts.ManagedQueue, logger logr.Logger),
@@ -942,14 +1009,6 @@ func (p *Processor) processAllQueuesConcurrently(
 	}
 
 	if len(resolvedQueues) == 0 {
-		return
-	}
-
-	if p.hosted {
-		// A hosted runtime orders the work itself: process the queues in iteration order.
-		for _, task := range resolvedQueues {
-			processFn(task.mq, task.logger)
-		}
 		return
 	}
 

@@ -22,6 +22,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // writeConfig writes body to a temp file and returns its path.
@@ -54,13 +56,16 @@ func TestLoadDefaults(t *testing.T) {
 		{"server.cert_path", cfg.Server.CertPath, ""},
 		{"server.tls_min_version", cfg.Server.TLSMinVersion, ""},
 		{"server.read_timeout", cfg.Server.ReadTimeout, 30 * time.Second},
-		{"server.write_timeout", cfg.Server.WriteTimeout, 120 * time.Second},
 		{"server.shutdown_timeout", cfg.Server.ShutdownTimeout, 25 * time.Second},
+		{"server.drain_timeout", cfg.Server.DrainTimeout, time.Duration(0)},
 		{"server.max_request_body_size", cfg.Server.MaxRequestBodySize, int64(DefaultMaxRequestBodySize)},
+		{"server.body_fields_sanitization_policy", cfg.Server.BodyFieldsSanitizationPolicy, request.BodyFieldsSanitizationPolicyStrip},
 		{"gateway.max_idle_conns_per_host", cfg.Gateway.MaxIdleConnsPerHost, 100},
 		{"gateway.idle_conn_timeout", cfg.Gateway.IdleConnTimeout, 90 * time.Second},
 		{"gateway.timeout", cfg.Gateway.Timeout, 60 * time.Second},
-		{"pipeline.use_openai_format", cfg.Pipeline.UseOpenAIFormat, true},
+		{"pipeline.worker_protocol", cfg.Pipeline.WorkerProtocol, "http"},
+		{"pipeline.worker_format", cfg.Pipeline.WorkerFormat, WorkerFormatPassthrough},
+		{"pipeline.max_step_reruns", cfg.Pipeline.MaxStepReruns, 0},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -75,10 +80,174 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.Server.TLSCipherSuites) != 0 {
 		t.Errorf("server.tls_cipher_suites = %v, want empty", cfg.Server.TLSCipherSuites)
 	}
+
+	if len(cfg.DeprecatedKeys) != 0 {
+		t.Errorf("DeprecatedKeys = %v, want empty", cfg.DeprecatedKeys)
+	}
+	if len(cfg.DeprecatedAliases) != 0 {
+		t.Errorf("DeprecatedAliases = %v, want empty", cfg.DeprecatedAliases)
+	}
+}
+
+func TestLoadWorkerFormat(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		envKey      string
+		envVal      string
+		wantFormat  string
+		wantAliases []DeprecatedAlias
+	}{
+		{
+			name:       "explicit_passthrough",
+			body:       "pipeline:\n  worker_format: passthrough\n",
+			wantFormat: WorkerFormatPassthrough,
+		},
+		{
+			name:       "explicit_tokens",
+			body:       "pipeline:\n  worker_format: tokens\n",
+			wantFormat: WorkerFormatTokens,
+		},
+		{
+			name:       "env_tokens",
+			body:       "",
+			envKey:     "COORDINATOR_PIPELINE_WORKER_FORMAT",
+			envVal:     "tokens",
+			wantFormat: WorkerFormatTokens,
+		},
+		{
+			name:       "legacy_file_true",
+			body:       "pipeline:\n  use_openai_format: true\n",
+			wantFormat: WorkerFormatPassthrough,
+			wantAliases: []DeprecatedAlias{
+				{Key: "pipeline.use_openai_format", Replacement: "pipeline.worker_format"},
+			},
+		},
+		{
+			name:       "legacy_file_false",
+			body:       "pipeline:\n  use_openai_format: false\n",
+			wantFormat: WorkerFormatTokens,
+			wantAliases: []DeprecatedAlias{
+				{Key: "pipeline.use_openai_format", Replacement: "pipeline.worker_format"},
+			},
+		},
+		{
+			name:       "legacy_env_false",
+			body:       "",
+			envKey:     "COORDINATOR_PIPELINE_USE_OPENAI_FORMAT",
+			envVal:     "false",
+			wantFormat: WorkerFormatTokens,
+			wantAliases: []DeprecatedAlias{
+				{Key: "pipeline.use_openai_format", Replacement: "pipeline.worker_format"},
+			},
+		},
+		{
+			name:       "legacy_step_param_reports_alias",
+			body:       "pipeline:\n  worker_format: passthrough\n  steps:\n    - type: encode\n      params:\n        use_openai_format: false\n",
+			wantFormat: WorkerFormatPassthrough,
+			wantAliases: []DeprecatedAlias{
+				{Key: "pipeline.steps[0].params.use_openai_format", Replacement: "pipeline.steps[0].params.worker_format"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.envKey != "" {
+				t.Setenv(tt.envKey, tt.envVal)
+			}
+			cfg, err := Load(writeConfig(t, tt.body))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Pipeline.WorkerFormat != tt.wantFormat {
+				t.Errorf("pipeline.worker_format = %q, want %q", cfg.Pipeline.WorkerFormat, tt.wantFormat)
+			}
+			if cfg.Pipeline.UseOpenAIFormat != nil {
+				t.Errorf("pipeline.use_openai_format = %v, want nil after normalization", *cfg.Pipeline.UseOpenAIFormat)
+			}
+			if !slices.Equal(cfg.DeprecatedAliases, tt.wantAliases) {
+				t.Errorf("DeprecatedAliases = %v, want %v", cfg.DeprecatedAliases, tt.wantAliases)
+			}
+			if len(cfg.DeprecatedKeys) != 0 {
+				t.Errorf("DeprecatedKeys = %v, want empty", cfg.DeprecatedKeys)
+			}
+		})
+	}
+}
+
+func TestLoadWorkerFormatErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		envKey string
+		envVal string
+	}{
+		{
+			name: "invalid_value",
+			body: "pipeline:\n  worker_format: openai\n",
+		},
+		{
+			name:   "invalid_env_value",
+			body:   "",
+			envKey: "COORDINATOR_PIPELINE_WORKER_FORMAT",
+			envVal: "invalid",
+		},
+		{
+			name: "both_set_in_file",
+			body: "pipeline:\n  worker_format: passthrough\n  use_openai_format: true\n",
+		},
+		{
+			name:   "file_format_and_env_legacy",
+			body:   "pipeline:\n  worker_format: passthrough\n",
+			envKey: "COORDINATOR_PIPELINE_USE_OPENAI_FORMAT",
+			envVal: "false",
+		},
+		{
+			name:   "file_legacy_and_env_format",
+			body:   "pipeline:\n  use_openai_format: true\n",
+			envKey: "COORDINATOR_PIPELINE_WORKER_FORMAT",
+			envVal: "tokens",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.envKey != "" {
+				t.Setenv(tt.envKey, tt.envVal)
+			}
+			if _, err := Load(writeConfig(t, tt.body)); err == nil {
+				t.Fatal("Load() error = nil, want failure")
+			}
+		})
+	}
+}
+
+func TestLoadDeprecatedWriteTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		env  bool
+	}{
+		{name: "file", body: "server:\n  write_timeout: 600s\n"},
+		{name: "env", body: "", env: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.env {
+				t.Setenv("COORDINATOR_SERVER_WRITE_TIMEOUT", "600s")
+			}
+			cfg, err := Load(writeConfig(t, tt.body))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if want := []string{"server.write_timeout"}; !slices.Equal(cfg.DeprecatedKeys, want) {
+				t.Errorf("DeprecatedKeys = %v, want %v", cfg.DeprecatedKeys, want)
+			}
+		})
+	}
 }
 
 func TestLoadEnvOverride(t *testing.T) {
-	const body = "log_level: 2\npipeline:\n  use_openai_format: true\n"
+	const body = "log_level: 2\npipeline:\n  worker_format: passthrough\n"
 
 	tests := []struct {
 		name   string
@@ -86,6 +255,14 @@ func TestLoadEnvOverride(t *testing.T) {
 		envVal string
 		check  func(*Config) (got, want any)
 	}{
+		{
+			name:   "server.body_fields_sanitization_policy",
+			envKey: "COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY",
+			envVal: "reject",
+			check: func(c *Config) (any, any) {
+				return c.Server.BodyFieldsSanitizationPolicy, request.BodyFieldsSanitizationPolicyReject
+			},
+		},
 		{
 			name:   "top-level scalar",
 			envKey: "COORDINATOR_LOG_LEVEL",
@@ -95,10 +272,40 @@ func TestLoadEnvOverride(t *testing.T) {
 		{
 			// Nested keys reach viper only because Load installs a "." -> "_"
 			// env key replacer; config/coordinator/coordinator.yaml documents this var.
-			name:   "nested bool",
-			envKey: "COORDINATOR_PIPELINE_USE_OPENAI_FORMAT",
-			envVal: "false",
-			check:  func(c *Config) (any, any) { return c.Pipeline.UseOpenAIFormat, false },
+			name:   "worker format",
+			envKey: "COORDINATOR_PIPELINE_WORKER_FORMAT",
+			envVal: "tokens",
+			check:  func(c *Config) (any, any) { return c.Pipeline.WorkerFormat, WorkerFormatTokens },
+		},
+		{
+			name:   "worker protocol",
+			envKey: "COORDINATOR_PIPELINE_WORKER_PROTOCOL",
+			envVal: "grpc",
+			check:  func(c *Config) (any, any) { return c.Pipeline.WorkerProtocol, "grpc" },
+		},
+		{
+			name:   "force stream",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM",
+			envVal: "true",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStream, true },
+		},
+		{
+			name:   "force stream buffer size",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM_BUFFER_SIZE",
+			envVal: "512MiB",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamBufferSize, "512MiB" },
+		},
+		{
+			name:   "force stream max request size",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE",
+			envVal: "128KiB",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamMaxRequestSize, "128KiB" },
+		},
+		{
+			name:   "max step re-runs",
+			envKey: "COORDINATOR_PIPELINE_MAX_STEP_RERUNS",
+			envVal: "2",
+			check:  func(c *Config) (any, any) { return c.Pipeline.MaxStepReruns, 2 },
 		},
 		{
 			name:   "metrics certificate path",
@@ -232,6 +439,16 @@ func TestLoadExplicitEmptyForwardResponseHeaders(t *testing.T) {
 	}
 	if len(cfg.Pipeline.ForwardResponseHeaders) != 0 {
 		t.Fatalf("pipeline.forward_response_headers = %v, want explicitly disabled", cfg.Pipeline.ForwardResponseHeaders)
+	}
+}
+
+func TestLoadMaxStepReruns(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "pipeline:\n  max_step_reruns: 1\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got := cfg.Pipeline.MaxStepReruns; got != 1 {
+		t.Fatalf("pipeline.max_step_reruns = %d, want 1", got)
 	}
 }
 

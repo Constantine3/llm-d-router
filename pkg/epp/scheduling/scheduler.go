@@ -67,9 +67,13 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	handlerName := s.profileHandler.TypedName()
 
 	scheduleStart := time.Now()
+	var failureReason string
 	defer func() {
 		metrics.RecordSchedulerE2ELatency(ctx, time.Since(scheduleStart))
 		metrics.RecordSchedulerAttempt(err, request.TargetModel, result)
+		if err != nil {
+			metrics.RecordSchedulerFailure(failureReason)
+		}
 	}()
 
 	profileRunResults := map[string]*fwksched.ProfileRunResult{}
@@ -130,6 +134,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	}
 
 	if len(profileRunResults) == 0 {
+		failureReason = metrics.SchedulerFailureReasonNoProfileSelected
 		err = fmt.Errorf("failed to run any scheduler profile for request %s", request.RequestID)
 		return nil, err
 	}
@@ -141,8 +146,12 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	before := time.Now()
 	result, err = s.profileHandler.ProcessResults(ctx, scopedRequest, profileRunResults)
 	metrics.RecordPluginProcessingLatency(processProfilesResultsExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))
+	failureReason = metrics.SchedulerFailureReasonProfileHandlerError
 	if err == nil {
 		err = violations.Write()
+	} else if len(profileRunErrors) > 0 {
+		// A profile run fails only when its filters remove every candidate.
+		failureReason = metrics.SchedulerFailureReasonAllFiltered
 	}
 	if verboseEnabled && err == nil {
 		loggerVerbose.Info("Completed running profile handler ProcessResults successfully", "plugin", handlerName)
@@ -163,13 +172,27 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 		err = errors.Join(errs...)
 	}
 
+	fillDefaultPrefillProfile(result)
+
 	return result, err
+}
+
+// fillDefaultPrefillProfile names the prefill profile on a result whose handler
+// left it unnamed, when the result carries a profile under the default name.
+func fillDefaultPrefillProfile(result *fwksched.SchedulingResult) {
+	if result == nil || result.PrefillProfileName != "" {
+		return
+	}
+	if result.ProfileResults[fwksched.DefaultPrefillProfile] == nil {
+		return
+	}
+	result.PrefillProfileName = fwksched.DefaultPrefillProfile
 }
 
 func runSchedulerProfile(ctx context.Context, name string, profile fwksched.SchedulerProfile,
 	request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
 ) (*fwksched.ProfileRunResult, error) {
-	profileCtx, span := tracing.Tracer(TracerScope).Start(ctx, "run_scheduler_profile",
+	profileCtx, span := tracing.Tracer(TracerScope).Start(ctx, semconv.LLMDEPPSpanRunSchedulerProfile,
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(semconv.LLMDEPPProfileName(name)),
 	)

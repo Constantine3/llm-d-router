@@ -164,118 +164,118 @@ pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector.go	M
 pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization/detector.go	Detector.maybeLogStaleEndpoints	time.Now	1	now := time.Now().UnixNano()
 pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/config.go	validateExplicitConfig	range-map	1	for p, c := range cfg.Ceilings {
 pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/priority_holdback.go	buildExplicitAnchors	range-map	1	for p, c := range ceilings {
-pkg/epp/framework/plugins/requestcontrol/admitter/probabilisticadmitter/plugin.go	newAdmitter	rand.Float64	1	randFn: rand.Float64,
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/indexer.go	indexer.PodBlockCounts	range-map	1	for pod, pc := range caches {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/indexer.go	indexer.Pods	range-map	1	for pod := range i.pods {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/indexer.go	indexer.reportOnce	range-map	1	for pod, size := range counts {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/plugin.go	dataProducer.Produce	range-map	1	for server, blocks := range prefixCacheServers {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/plugin.go	dataProducer.snapshotState	range-map	1	for pod, blocks := range counts {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/types.go	SchedulingContextState.Clone	range-map	1	for key, value := range s.PredictedCachedTokens {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/approximateprefix/types.go	SchedulingContextState.Clone	range-map	1	for key, value := range s.PrefixCacheServers {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/burstprefix/assign.go	assign	range-map	1	for key := range counts {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/burstprefix/assign.go	batchIndex.longestPrefix	range-map	1	for name := range holders {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/burstprefix/assign.go	sharedPrefixKeys	range-map	1	for key, s := range keySig {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.AfterFunc	1	time.AfterFunc(p.window, func() { p.seal(b) })
-pkg/epp/framework/plugins/requestcontrol/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.Now	1	e := &entry{hashes: hashes, pods: pods, enqueued: time.Now()}
-pkg/epp/framework/plugins/requestcontrol/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.Since	1	log.FromContext(ctx).V(logutil.DEBUG).Info("burst batch sealed", "wait_ms", time.Since(e.enqueued).Milliseconds())
-pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/producer.go	InFlightLoadProducer.PreRequest	range-map	1	for profileName, profileResult := range result.ProfileResults {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/producer.go	InFlightLoadProducer.ResponseBody	range-map	1	for profileName, profileResult := range result.ProfileResults {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range endpointSet {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range requestCounts {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range tokenCounts {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload/producer.go	concurrencyTracker.snapshot	range-map	1	for endpointID, counter := range t.counts {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/latencyobserver/flush.go	Observer.Dispatch	time.Now	1	p.publish(ctx, id, p.stateFor(id), time.Now())
-pkg/epp/framework/plugins/requestcontrol/dataproducer/latencyobserver/hooks.go	Observer.PreRequest	time.Now	1	dispatchedAt: time.Now(),
-pkg/epp/framework/plugins/requestcontrol/dataproducer/latencyobserver/hooks.go	Observer.observeFirstChunk	time.Now	1	now := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/latencyobserver/plugin.go	Observer.snapshotDebugState	range-map	1	for id, state := range p.state {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/cache.go	podCache.keys	range-map	1	for hash := range c.entries {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/prerequest.go	placementState.OnEvicted	go-statement	1	go s.producer.completePlacements(requestID, s.placements, false)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	New	go-statement	1	go p.cleanupLoop(ctx)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	Producer.DumpState	range-map	1	for pod, cache := range p.caches {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	Producer.cleanupLoop	time.NewTicker	1	ticker := time.NewTicker(podCleanupInterval)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	Producer.recordItemLookups	range-map	1	for pod, podCache := range p.caches {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	Producer.removeStalePods	range-map	1	for pod := range p.caches {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	itemSlice	range-map	1	for _, item := range itemsByHash {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/multimodal/producer.go	itemsFromGenerateFeatures	range-map	1	for modality := range mmHashes {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/blockkeys.go	multimodalBlockIndices	range-map	1	for i := range seen {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	go-statement	1	go cache.Start()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	go-statement	1	go func() {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	ttlcache.Cache.Start	1	go cache.Start()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	ttlcache.New	1	cache := ttlcache.New[string, *speculativeEntries](
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/producer.go	New	go-statement	1	go indexer.Run(ctx)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/producer.go	Producer.produceFromBlockKeys	range-map	2	for pod, m := range promptMatches {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache/producer.go	addPodMatch	range-map	1	for tier, count := range b.BlocksByTier {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.coalesceDispatcher	go-statement	1	go func() {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.coalesceDispatcher	time.NewTimer	1	timer = time.NewTimer(p.config.CoalesceWindow)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.dispatchBatch	context.WithTimeout	1	ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.doPredictBulkStrictHTTP	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- URL is operator-configured in config.PredictionURLs
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	New	go-statement	1	go p.backgroundLoop()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	New	go-statement	1	go p.coalesceDispatcher()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.Stop	sync.WaitGroup.Wait	1	p.wg.Wait() // Wait for the background loop to finish
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.backgroundLoop	context.WithTimeout	2	ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.backgroundLoop	time.NewTicker	1	flushTicker := time.NewTicker(p.config.FlushInterval)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.backgroundLoop	time.NewTicker	1	metricsTicker := time.NewTicker(p.config.MetricsRefreshInterval)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/metrics.go	Predictor.GetMetrics	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- URL is operator-configured in config.TrainingURL
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.PredictBulk	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.PredictionURLs
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.getRandomPredictionURL	rand.IntN	1	index := rand.IntN(len(p.config.PredictionURLs)) //#nosec -- non-crypto load-balancing pick across configured URLs
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.predictBayesianRidge	time.Now	1	PredictedAt: time.Now(),
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.predictHTTP	http.Client.Do	1	resp, err := p.httpClient.Do(httpReq) //#nosec -- operator-config URL via config.PredictionURLs
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.refreshServerStatus	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.TrainingURL
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/training.go	NewTrainingEntry	time.Now	1	Timestamp: time.Now(),
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.flushTraining	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.TrainingURL
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.getXGBoostTrees	http.Client.Do	1	tpotResp, err := p.httpClient.Do(tpotReq) //#nosec -- operator-config URL via config.TrainingURL
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.getXGBoostTrees	http.Client.Do	1	ttftResp, err := p.httpClient.Do(ttftReq) //#nosec -- operator-config URL via config.TrainingURL
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.refreshModelInfo	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.TrainingURL
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.sampleFromSlice	rand.Shuffle	1	rand.Shuffle(len(sample), func(i, j int) { //#nosec -- non-crypto sampling for training-set order
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	NewPredictedLatency	go-statement	1	go predictedLatency.sloContextStore.Start()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	NewPredictedLatency	ttlcache.Cache.Start	1	go predictedLatency.sloContextStore.Start()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	NewPredictedLatency	ttlcache.New	1	predictedLatency.sloContextStore = ttlcache.New(
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	PredictedLatency.snapshotState	range-map	1	for id, a := range endpoints {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	PredictedLatency.snapshotState	sync.Map.Range	1	pl.runningRequestLists.Range(func(key, value any) bool {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	startPredictor	context.WithTimeout	1	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/plugin.go	startPredictor	go-statement	1	go func() {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/requestcontrol_hooks.go	PredictedLatency.PreRequest	time.Now	1	predictedLatencyCtx.requestReceivedTimestamp = time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/requestcontrol_hooks.go	PredictedLatency.ResponseBody	time.Now	1	now := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/requestcontrol_hooks.go	processPreRequestForLatencyPrediction	time.Now	1	predictedLatencyCtx.lastTokenTimestamp = time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/training.go	bulkPredictWithMetrics	time.Now	1	start := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/training.go	bulkPredictWithMetrics	time.Since	1	duration := time.Since(start)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/training.go	refreshLastSeenMetrics	range-map	1	for profileName, profileResult := range sr.ProfileResults {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionstate/producer.go	Factory	go-statement	1	go p.runEviction(handle.Context())
-pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionstate/producer.go	Producer.runEviction	time.NewTicker	1	ticker := time.NewTicker(p.evictionSweepInterval)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionstate/producer.go	Producer.runEviction	time.Now	1	p.evictIdle(time.Now())
-pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionstate/registry.go	SessionStateRegistry.EvictIdle	range-map	1	for identity, record := range r.sessions {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionstate/registry.go	SessionStateRegistry.GetState	time.Now	1	now := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/sessionstate/registry.go	SessionStateRegistry.RecordDispatch	time.Now	1	now := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/endpoint_discovery.go	discoveredEndpointPicker.PickExcluding	range-map	1	for _, c := range p.capabilities {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/endpoint_discovery.go	discoveredEndpointPicker.PickExcluding	time.Now	1	now := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/endpoint_discovery.go	discoveredEndpointPicker.rebuildOrdered	range-map	1	for id := range p.endpoints {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	context.WithTimeout	1	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	go-statement	1	go func(id string, c *renderCapability) {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	range-map	1	for id, c := range p.capabilities {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	range-map	1	for id, c := range snapshot {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	sync.WaitGroup.Wait	2	wg.Wait()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	time.Now	1	c.refreshed = time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.watchModelLimits	time.NewTicker	1	ticker := time.NewTicker(30 * time.Second)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/model_limits.go	readModelLimit	http.Client.Do	1	resp, err := client.Do(req)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/tokenizer.go	NewPlugin	go-statement	1	go endpointPicker.watchModelLimits(ctx, renderer.client, config.ModelName)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/tokenizer.go	convertMMFeaturesToUpstream	range-map	1	for modality, hashes := range src.MMHashes {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/vllm_http.go	toKVCacheMM	range-map	1	for k, prs := range f.MMPlaceholders {
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	context.WithTimeout	1	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	time.Now	1	start := time.Now()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	time.Since	1	defer func() { r.observeRender(ctx, path, timeout, time.Since(start), err) }()
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSONAttempt	context.WithTimeout	1	reqCtx, cancel = context.WithTimeout(reqCtx, r.attemptTimeout)
-pkg/epp/framework/plugins/requestcontrol/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSONAttempt	http.Client.Do	1	httpResp, err := r.client.Do(httpReq)
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/metrics.go	recordRevisionGatingShares	range-map	1	for revision := range current.roleCounts {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/metrics.go	recordRevisionGatingShares	range-map	1	for revision := range previous.roleCounts {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/plugin.go	Screener.rebuildDistributionLocked	range-map	1	for _, pod := range c.pods {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/plugin.go	dominantRole	range-map	1	for _, perRole := range covered {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	1	for _, weight := range weights {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	2	for revision, perRole := range covered {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	1	for revision, perRole := range roleCounts {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	1	for revision, weight := range weights {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/screener.go	Screener.Screen	range-map	1	for revision := range seenRevisions {
-pkg/epp/framework/plugins/requestcontrol/screener/disaggregatedsetrollout/screener.go	pickWeightedRevision	range-map	1	for revision, share := range shares {
-pkg/epp/framework/plugins/requestcontrol/selectivekv/plugin.go	Plugin.externalReusableTokens	range-map	1	for tier, blocks := range byTier {
+pkg/epp/framework/plugins/requesthandling/admitter/probabilisticadmitter/plugin.go	newAdmitter	rand.Float64	1	randFn: rand.Float64,
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/indexer.go	indexer.PodBlockCounts	range-map	1	for pod, pc := range caches {
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/indexer.go	indexer.Pods	range-map	1	for pod := range i.pods {
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/indexer.go	indexer.reportOnce	range-map	1	for pod, size := range counts {
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/plugin.go	dataProducer.Produce	range-map	1	for server, blocks := range prefixCacheServers {
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/plugin.go	dataProducer.snapshotState	range-map	1	for pod, blocks := range counts {
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/types.go	SchedulingContextState.Clone	range-map	1	for key, value := range s.PredictedCachedTokens {
+pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/types.go	SchedulingContextState.Clone	range-map	1	for key, value := range s.PrefixCacheServers {
+pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/assign.go	assign	range-map	1	for key := range counts {
+pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/assign.go	batchIndex.longestPrefix	range-map	1	for name := range holders {
+pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/assign.go	sharedPrefixKeys	range-map	1	for key, s := range keySig {
+pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.AfterFunc	1	time.AfterFunc(p.window, func() { p.seal(b) })
+pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.Now	1	e := &entry{hashes: hashes, pods: pods, enqueued: time.Now()}
+pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix/plugin.go	dataProducer.Produce	time.Since	1	log.FromContext(ctx).V(logutil.DEBUG).Info("burst batch sealed", "wait_ms", time.Since(e.enqueued).Milliseconds())
+pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.PreRequest	range-map	1	for profileName, profileResult := range result.ProfileResults {
+pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.ResponseBody	range-map	1	for profileName, profileResult := range result.ProfileResults {
+pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range endpointSet {
+pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range requestCounts {
+pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	InFlightLoadProducer.snapshotState	range-map	1	for endpointID := range tokenCounts {
+pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go	concurrencyTracker.snapshot	range-map	1	for endpointID, counter := range t.counts {
+pkg/epp/framework/plugins/requesthandling/dataproducer/latencyobserver/flush.go	Observer.Dispatch	time.Now	1	p.publish(ctx, id, p.stateFor(id), time.Now())
+pkg/epp/framework/plugins/requesthandling/dataproducer/latencyobserver/hooks.go	Observer.PreRequest	time.Now	1	dispatchedAt: time.Now(),
+pkg/epp/framework/plugins/requesthandling/dataproducer/latencyobserver/hooks.go	Observer.observeFirstChunk	time.Now	1	now := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/latencyobserver/plugin.go	Observer.snapshotDebugState	range-map	1	for id, state := range p.state {
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache.go	podCache.keys	range-map	1	for hash := range c.entries {
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go	placementState.OnEvicted	go-statement	1	go s.producer.completePlacements(requestID, s.placements, false)
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	New	go-statement	1	go p.cleanupLoop(ctx)
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	Producer.DumpState	range-map	1	for pod, cache := range p.caches {
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	Producer.cleanupLoop	time.NewTicker	1	ticker := time.NewTicker(podCleanupInterval)
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	Producer.recordItemLookups	range-map	1	for pod, podCache := range p.caches {
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	Producer.removeStalePods	range-map	1	for pod := range p.caches {
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	itemSlice	range-map	1	for _, item := range itemsByHash {
+pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer.go	itemsFromGenerateFeatures	range-map	1	for modality := range mmHashes {
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/blockkeys.go	multimodalBlockIndices	range-map	1	for i := range seen {
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	go-statement	1	go cache.Start()
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	go-statement	1	go func() {
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	ttlcache.Cache.Start	1	go cache.Start()
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/prerequest.go	buildSpeculativeCache	ttlcache.New	1	cache := ttlcache.New[string, *speculativeEntries](
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go	New	go-statement	1	go indexer.Run(ctx)
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go	Producer.produceFromBlockKeys	range-map	2	for pod, m := range promptMatches {
+pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go	addPodMatch	range-map	1	for tier, count := range b.BlocksByTier {
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.coalesceDispatcher	go-statement	1	go func() {
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.coalesceDispatcher	time.NewTimer	1	timer = time.NewTimer(p.config.CoalesceWindow)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.dispatchBatch	context.WithTimeout	1	ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/coalescer.go	Predictor.doPredictBulkStrictHTTP	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- URL is operator-configured in config.PredictionURLs
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	New	go-statement	1	go p.backgroundLoop()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	New	go-statement	1	go p.coalesceDispatcher()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.Stop	sync.WaitGroup.Wait	1	p.wg.Wait() // Wait for the background loop to finish
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.backgroundLoop	context.WithTimeout	2	ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.backgroundLoop	time.NewTicker	1	flushTicker := time.NewTicker(p.config.FlushInterval)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/latencypredictor_async.go	Predictor.backgroundLoop	time.NewTicker	1	metricsTicker := time.NewTicker(p.config.MetricsRefreshInterval)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/metrics.go	Predictor.GetMetrics	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- URL is operator-configured in config.TrainingURL
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.PredictBulk	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.PredictionURLs
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.getRandomPredictionURL	rand.IntN	1	index := rand.IntN(len(p.config.PredictionURLs)) //#nosec -- non-crypto load-balancing pick across configured URLs
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.predictBayesianRidge	time.Now	1	PredictedAt: time.Now(),
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.predictHTTP	http.Client.Do	1	resp, err := p.httpClient.Do(httpReq) //#nosec -- operator-config URL via config.PredictionURLs
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/prediction.go	Predictor.refreshServerStatus	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.TrainingURL
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/training.go	NewTrainingEntry	time.Now	1	Timestamp: time.Now(),
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.flushTraining	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.TrainingURL
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.getXGBoostTrees	http.Client.Do	1	tpotResp, err := p.httpClient.Do(tpotReq) //#nosec -- operator-config URL via config.TrainingURL
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.getXGBoostTrees	http.Client.Do	1	ttftResp, err := p.httpClient.Do(ttftReq) //#nosec -- operator-config URL via config.TrainingURL
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.refreshModelInfo	http.Client.Do	1	resp, err := p.httpClient.Do(req) //#nosec -- operator-config URL via config.TrainingURL
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/training.go	Predictor.sampleFromSlice	rand.Shuffle	1	rand.Shuffle(len(sample), func(i, j int) { //#nosec -- non-crypto sampling for training-set order
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	NewPredictedLatency	go-statement	1	go predictedLatency.sloContextStore.Start()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	NewPredictedLatency	ttlcache.Cache.Start	1	go predictedLatency.sloContextStore.Start()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	NewPredictedLatency	ttlcache.New	1	predictedLatency.sloContextStore = ttlcache.New(
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	PredictedLatency.snapshotState	range-map	1	for id, a := range endpoints {
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	PredictedLatency.snapshotState	sync.Map.Range	1	pl.runningRequestLists.Range(func(key, value any) bool {
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	startPredictor	context.WithTimeout	1	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/plugin.go	startPredictor	go-statement	1	go func() {
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/requestcontrol_hooks.go	PredictedLatency.PreRequest	time.Now	1	predictedLatencyCtx.requestReceivedTimestamp = time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/requestcontrol_hooks.go	PredictedLatency.ResponseBody	time.Now	1	now := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/requestcontrol_hooks.go	processPreRequestForLatencyPrediction	time.Now	1	predictedLatencyCtx.lastTokenTimestamp = time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/training.go	bulkPredictWithMetrics	time.Now	1	start := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/training.go	bulkPredictWithMetrics	time.Since	1	duration := time.Since(start)
+pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/training.go	refreshLastSeenMetrics	range-map	1	for profileName, profileResult := range sr.ProfileResults {
+pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate/producer.go	Factory	go-statement	1	go p.runEviction(handle.Context())
+pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate/producer.go	Producer.runEviction	time.NewTicker	1	ticker := time.NewTicker(p.evictionSweepInterval)
+pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate/producer.go	Producer.runEviction	time.Now	1	p.evictIdle(time.Now())
+pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate/registry.go	SessionStateRegistry.EvictIdle	range-map	1	for identity, record := range r.sessions {
+pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate/registry.go	SessionStateRegistry.GetState	time.Now	1	now := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate/registry.go	SessionStateRegistry.RecordDispatch	time.Now	1	now := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/endpoint_discovery.go	discoveredEndpointPicker.PickExcluding	range-map	1	for _, c := range p.capabilities {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/endpoint_discovery.go	discoveredEndpointPicker.PickExcluding	time.Now	1	now := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/endpoint_discovery.go	discoveredEndpointPicker.rebuildOrdered	range-map	1	for id := range p.endpoints {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	context.WithTimeout	1	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	go-statement	1	go func(id string, c *renderCapability) {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	range-map	1	for id, c := range p.capabilities {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	range-map	1	for id, c := range snapshot {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	sync.WaitGroup.Wait	2	wg.Wait()
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.refreshModelLimits	time.Now	1	c.refreshed = time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	discoveredEndpointPicker.watchModelLimits	time.NewTicker	1	ticker := time.NewTicker(30 * time.Second)
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/model_limits.go	readModelLimit	http.Client.Do	1	resp, err := client.Do(req)
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/tokenizer.go	NewPlugin	go-statement	1	go endpointPicker.watchModelLimits(ctx, renderer.client, config.ModelName)
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/tokenizer.go	convertMMFeaturesToUpstream	range-map	1	for modality, hashes := range src.MMHashes {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	toKVCacheMM	range-map	1	for k, prs := range f.MMPlaceholders {
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	context.WithTimeout	1	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	time.Now	1	start := time.Now()
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSON	time.Since	1	defer func() { r.observeRender(ctx, path, timeout, time.Since(start), err) }()
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSONAttempt	context.WithTimeout	1	reqCtx, cancel = context.WithTimeout(reqCtx, r.attemptTimeout)
+pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/vllm_http.go	vllmHTTPRenderer.postJSONAttempt	http.Client.Do	1	httpResp, err := r.client.Do(httpReq)
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/metrics.go	recordRevisionGatingShares	range-map	1	for revision := range current.roleCounts {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/metrics.go	recordRevisionGatingShares	range-map	1	for revision := range previous.roleCounts {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go	Screener.rebuildDistributionLocked	range-map	1	for _, pod := range c.pods {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go	dominantRole	range-map	1	for _, perRole := range covered {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	1	for _, weight := range weights {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	2	for revision, perRole := range covered {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	1	for revision, perRole := range roleCounts {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go	newRevisionDistribution	range-map	1	for revision, weight := range weights {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/screener.go	Screener.Screen	range-map	1	for revision := range seenRevisions {
+pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/screener.go	pickWeightedRevision	range-map	1	for revision, share := range shares {
+pkg/epp/framework/plugins/requesthandling/selectivekv/plugin.go	Plugin.externalReusableTokens	range-map	1	for tier, blocks := range byTier {
 pkg/epp/framework/plugins/requesthandling/parsers/anthropic/anthropic.go	AnthropicParser.ParseResponse	range-map	1	for k, v := range headers {
 pkg/epp/framework/plugins/requesthandling/parsers/openai/openai.go	extractUsageHeaders	range-map	1	for header, target := range map[string]*int{
 pkg/epp/framework/plugins/requesthandling/parsers/openai/openai.go	headerValue	range-map	1	for key, value := range headers {

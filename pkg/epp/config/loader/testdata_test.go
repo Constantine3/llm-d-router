@@ -126,6 +126,39 @@ plugins:
     detectors: [decode-concurrency, prefill-queue]
 `
 
+// cacheAwareAdmitterBeforeDetectorText lists the prefix-cache-aware admitter before the detector it
+// references; the loader must instantiate the detector first.
+const cacheAwareAdmitterBeforeDetectorText = `
+apiVersion: llm-d.ai/v1alpha1
+kind: EndpointPickerConfig
+plugins:
+- name: shed
+  type: prefix-cache-aware-admitter
+  parameters:
+    saturationDetectorRef: pool-concurrency
+    shedThreshold: 0.8
+    minHitRatio: 0.6
+- name: pool-concurrency
+  type: concurrency-detector
+  parameters:
+    concurrencyMode: hybrid
+    maxConcurrency: 4
+    maxTokenConcurrency: 1000
+`
+
+// cacheAwareAdmitterMissingDetectorText references a detector that is not configured.
+const cacheAwareAdmitterMissingDetectorText = `
+apiVersion: llm-d.ai/v1alpha1
+kind: EndpointPickerConfig
+plugins:
+- name: shed
+  type: prefix-cache-aware-admitter
+  parameters:
+    saturationDetectorRef: nowhere
+    shedThreshold: 0.8
+    minHitRatio: 0.6
+`
+
 // maxSaturationDetectorStageScopedText represents a valid config with a composite saturation
 // detector whose children are restricted to pipeline stages
 const maxSaturationDetectorStageScopedText = `
@@ -718,6 +751,67 @@ schedulingProfiles:
 - name: default
   plugins:
   - pluginRef: non-existent-plugin
+`
+
+// errorPluginReferencesUndefinedProfileText has a plugin whose parameters name a profile that wasn't defined.
+const errorPluginReferencesUndefinedProfileText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profile-filter
+  type: test-profile-name-filter
+  parameters:
+    profileName: prefill
+- name: profileHandler
+  type: test-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: profile-filter
+`
+
+// successPluginReferencesDefinedProfileText has a plugin whose parameters name a defined profile.
+const successPluginReferencesDefinedProfileText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profile-filter
+  type: test-profile-name-filter
+  parameters:
+    profileName: default
+- name: profileHandler
+  type: test-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: profile-filter
+`
+
+// successPluginOmitsProfileText has a plugin that leaves profileName unset.
+const successPluginOmitsProfileText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profile-filter
+  type: test-profile-name-filter
+- name: profileHandler
+  type: test-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: profile-filter
+`
+
+// successPluginReferencesImplicitDefaultProfileText names the profile the loader
+// creates when the config defines none.
+const successPluginReferencesImplicitDefaultProfileText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profile-filter
+  type: test-profile-name-filter
+  parameters:
+    profileName: default
 `
 
 // errorDuplicatePluginText defines the same plugin name twice.

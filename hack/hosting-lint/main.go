@@ -70,7 +70,7 @@ var excluded = []string{
 	"pkg/epp/framework/plugins/datalayer/source/mocks/",
 	"pkg/epp/framework/interface/flowcontrol/mocks/",
 	"pkg/epp/datalayer/mocks/",
-	"pkg/epp/framework/plugins/requestcontrol/dataproducer/predictedlatency/latencypredictorclient/tests/",
+	"pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient/tests/",
 }
 
 const (

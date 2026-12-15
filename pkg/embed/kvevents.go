@@ -26,7 +26,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/preciseprefixcache"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 

@@ -37,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,8 +75,11 @@ type AllowlistValidator struct {
 
 	gvr schema.GroupVersionResource // detected GVR
 
-	// allowedTargets maps hostport -> bool for allowed prefill targets
+	// allowedTargets holds the allowed host:port targets, allowedHosts their
+	// hosts for a P2P tier source that dials a port outside the pool target
+	// ports. Both are guarded by allowedTargetsMu.
 	allowedTargets   set.Set[string]
+	allowedHosts     set.Set[string]
 	allowedTargetsMu sync.RWMutex
 
 	// watchers for cleanup
@@ -127,6 +131,7 @@ func NewAllowlistValidator(enabled bool, poolGroup, namespace, poolName string) 
 		poolName:       poolName,
 		gvr:            gvr,
 		allowedTargets: set.New[string](),
+		allowedHosts:   set.New[string](),
 		podInformers:   make(map[string]cache.SharedInformer),
 		podStopChans:   make(map[string]chan struct{}),
 		poolPorts:      make(map[string][]string),
@@ -187,8 +192,20 @@ func (av *AllowlistValidator) Start(ctx context.Context) error {
 	av.podInformersMu.Unlock()
 
 	// Wait for cache sync
-	if !cache.WaitForCacheSync(av.stopCh, av.poolInformer.HasSynced) {
+	syncCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-av.stopCh:
+			cancel()
+		case <-syncCtx.Done():
+		}
+	}()
+	if !cache.WaitForCacheSync(syncCtx.Done(), av.poolInformer.HasSynced) {
 		av.Stop()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("failed to sync InferencePool cache: %w", err)
+		}
 		return fmt.Errorf("failed to sync InferencePool cache within timeout (check RBAC permissions for inferencepools.%s and that pool '%s' exists)", av.gvr.String(), av.poolName)
 	}
 
@@ -243,6 +260,22 @@ func (av *AllowlistValidator) IsAllowed(hostPort string) bool {
 	return allowed
 }
 
+// IsAllowedHost reports whether host is the IP or name of a pod selected by an
+// InferencePool. A pull over the OffloadingConnector P2P tier dials a tier
+// port that is not a pool target port, so the source is checked by host alone.
+func (av *AllowlistValidator) IsAllowedHost(host string) bool {
+	if !av.enabled {
+		return true
+	}
+
+	av.allowedTargetsMu.RLock()
+	allowed := av.allowedHosts.Has(host)
+	av.allowedTargetsMu.RUnlock()
+
+	av.logger.V(logging.DEBUG).Info("allowlist host check", "host", host, "allowed", allowed)
+	return allowed
+}
+
 // onInferencePoolAdd handles new InferencePool resources
 func (av *AllowlistValidator) onInferencePoolAdd(obj interface{}) {
 	pool := obj.(*unstructured.Unstructured)
@@ -250,9 +283,16 @@ func (av *AllowlistValidator) onInferencePoolAdd(obj interface{}) {
 	av.updatePodsForPool(pool)
 }
 
-// onInferencePoolUpdate handles updated InferencePool resources
-func (av *AllowlistValidator) onInferencePoolUpdate(_, newObj interface{}) {
+// onInferencePoolUpdate handles updated InferencePool resources. The informer
+// also calls it on every resync with the pool unchanged, and a status update
+// leaves the spec as it was. Neither changes the selector or target ports, and
+// restarting the pod informer for them would rebuild the allowlist from a
+// partly relisted pod cache, denying pool pods until the relist completes.
+func (av *AllowlistValidator) onInferencePoolUpdate(oldObj, newObj interface{}) {
 	pool := newObj.(*unstructured.Unstructured)
+	if oldPool, ok := oldObj.(*unstructured.Unstructured); ok && reflect.DeepEqual(oldPool.Object["spec"], pool.Object["spec"]) {
+		return
+	}
 	av.logger.Info("InferencePool updated", "name", pool.GetName())
 	av.updatePodsForPool(pool)
 }
@@ -403,6 +443,15 @@ func (av *AllowlistValidator) createPodInformer(poolName string, selector labels
 
 	// Start the informer with its own stop channel
 	go podInformer.Run(podStopCh)
+
+	// The pods of a replaced informer stay allowed until a rebuild, and a
+	// selector that matches no pods delivers no events, so rebuild once the
+	// new informer has listed its pods.
+	go func() {
+		if cache.WaitForCacheSync(podStopCh, podInformer.HasSynced) {
+			av.rebuildAllowlist()
+		}
+	}()
 }
 
 // onPodAdd handles new pods matching our selectors
@@ -413,10 +462,17 @@ func (av *AllowlistValidator) onPodAdd(obj interface{}) {
 	av.rebuildAllowlist()
 }
 
-// onPodUpdate handles updated pods
-func (av *AllowlistValidator) onPodUpdate(_, newObj interface{}) {
+// onPodUpdate handles updated pods. The informer also calls it for every pod
+// on each resync. The allowlist reads only the pod's name, which an update
+// cannot change, and its IP, so an update that keeps the IP is skipped.
+func (av *AllowlistValidator) onPodUpdate(oldObj, newObj interface{}) {
 	pod := newObj.(*unstructured.Unstructured)
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
+	if oldPod, ok := oldObj.(*unstructured.Unstructured); ok {
+		if oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP"); oldIP == podIP {
+			return
+		}
+	}
 	av.logger.V(logging.DEBUG).Info("Pod updated", "name", pod.GetName(), "ip", podIP)
 	av.rebuildAllowlist()
 }
@@ -439,6 +495,7 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 
 	// Clear existing allowlist
 	av.allowedTargets = set.New[string]()
+	av.allowedHosts = set.New[string]()
 
 	av.podInformersMu.RLock()
 	defer av.podInformersMu.RUnlock()
@@ -459,19 +516,20 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 		}
 	}
 
-	av.logger.Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
+	av.logger.V(logging.TRACE).Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
 }
 
 // addPodToAllowlist adds a host:port entry for each of the pod's addresses on each pool target port
 func (av *AllowlistValidator) addPodToAllowlist(pod *unstructured.Unstructured, poolName string, ports []string) {
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
 	podName := pod.GetName()
-	for _, port := range ports {
-		if podIP != "" {
-			av.allowedTargets.Insert(net.JoinHostPort(podIP, port))
+	for _, host := range []string{podIP, podName} {
+		if host == "" {
+			continue
 		}
-		if podName != "" {
-			av.allowedTargets.Insert(net.JoinHostPort(podName, port))
+		av.allowedHosts.Insert(host)
+		for _, port := range ports {
+			av.allowedTargets.Insert(net.JoinHostPort(host, port))
 		}
 	}
 

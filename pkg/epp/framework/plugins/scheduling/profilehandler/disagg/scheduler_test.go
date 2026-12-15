@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/testr"
 	"github.com/google/go-cmp/cmp"
@@ -30,10 +31,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log" // Import config for thresholds
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
@@ -57,22 +59,23 @@ const (
 // completionsBody builds a completions request body whose tokenized prompt carries
 // len(prompt)/averageCharactersPerToken token IDs, which the decider reads as
 // the input token count.
-func completionsBody(prompt string) *fwkrh.InferenceRequestBody {
-	return &fwkrh.InferenceRequestBody{
-		Completions:      &fwkrh.CompletionsRequest{Prompt: fwkrh.Prompt{Raw: prompt}},
-		TokenizedRequest: &fwkrh.TokenizedRequest{Prompts: []fwkrh.PromptTokens{{TokenIDs: make([]uint32, len(prompt)/averageCharactersPerToken)}}},
+func completionsBody(prompt string) *fwkrequest.InferenceRequestBody {
+	return &fwkrequest.InferenceRequestBody{
+		Completions:      &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: prompt}},
+		TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, len(prompt)/averageCharactersPerToken)}}},
 	}
 }
 
 // Tests the scheduler expected behavior.
 func TestPDSchedule(t *testing.T) {
+	scrapedAt := time.Now()
 	endpoint1 := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{
 			ID:      k8stypes.NamespacedName{Name: "endpoint1"},
 			Address: "1.2.3.4",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
@@ -81,7 +84,7 @@ func TestPDSchedule(t *testing.T) {
 			Address: "5.6.7.8",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 	noRoleEndpoint1 := fwksched.NewEndpoint(
@@ -89,7 +92,7 @@ func TestPDSchedule(t *testing.T) {
 			ID:      k8stypes.NamespacedName{Name: "noRoleEndpoint1"},
 			Address: "1.1.1.1",
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 2},
+		&fwkdl.Metrics{WaitingQueueSize: 2, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 
@@ -112,6 +115,7 @@ func TestPDSchedule(t *testing.T) {
 		},
 
 		PrimaryProfileName: decode,
+		PrefillProfileName: prefill,
 	}
 
 	decodeResult := &fwksched.SchedulingResult{
@@ -125,6 +129,7 @@ func TestPDSchedule(t *testing.T) {
 			},
 		},
 		PrimaryProfileName: decode,
+		PrefillProfileName: prefill,
 	}
 
 	tests := []struct {
@@ -157,6 +162,30 @@ func TestPDSchedule(t *testing.T) {
 			// than silently complete decode-only.
 			input: []fwksched.Endpoint{endpoint2},
 			err:   true,
+		},
+		{
+			name: "one decode endpoint, long prompt, embeddings path, no prefill endpoint available",
+			req: &fwksched.InferenceRequest{
+				RequestID:   uuid.NewString(),
+				TargetModel: "critical",
+				Body:        completionsBody("12345678901"),
+				Headers:     map[string]string{":path": reqcommon.PathEmbeddings},
+			},
+			// The sidecar has no P/D route for embeddings, so the request
+			// completes decode-only instead of failing for a missing prefill pod.
+			input:   []fwksched.Endpoint{endpoint2},
+			wantRes: decodeResult,
+		},
+		{
+			name: "1P1D - long prompt, embeddings path",
+			req: &fwksched.InferenceRequest{
+				RequestID:   uuid.NewString(),
+				TargetModel: "critical",
+				Body:        completionsBody("12345678906"),
+				Headers:     map[string]string{":path": reqcommon.PathEmbeddings},
+			},
+			input:   []fwksched.Endpoint{endpoint1, endpoint2},
+			wantRes: decodeResult,
 		},
 		{
 			name: "one prefill endpoint, long prompt",
@@ -220,6 +249,7 @@ func TestPDSchedule(t *testing.T) {
 					},
 				},
 				PrimaryProfileName: decode,
+				PrefillProfileName: prefill,
 			},
 		},
 		{
@@ -326,6 +356,7 @@ func TestPDSchedule(t *testing.T) {
 
 func TestPDSchedule_PrefillFirst(t *testing.T) {
 	ctx := context.Background()
+	scrapedAt := time.Now()
 
 	endpoint1 := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{
@@ -333,7 +364,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			Address: "1.2.3.4",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
@@ -342,7 +373,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			Address: "5.6.7.8",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 
@@ -364,6 +395,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			},
 		},
 		PrimaryProfileName: decode,
+		PrefillProfileName: prefill,
 	}
 
 	prefillSchedulerProfile := scheduling.NewSchedulerProfile().

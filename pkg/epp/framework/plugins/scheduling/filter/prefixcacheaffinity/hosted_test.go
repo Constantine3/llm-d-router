@@ -49,7 +49,7 @@ func explorations(seed uint64, n int) ([]bool, *streamRuntime) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0.5})
 	out := make([]bool, n)
 	for i := range out {
-		eps := []fwksched.Endpoint{makeEndpoint("a", 90, 100, 0), makeEndpoint("b", 10, 50, 0)}
+		eps := []fwksched.Endpoint{makeEndpoint("a", 90, 100, 0, -1), makeEndpoint("b", 10, 50, 0, -1)}
 		out[i] = len(p.Filter(ctx, nil, eps)) == 2
 	}
 	return out, rt

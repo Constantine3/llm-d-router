@@ -18,7 +18,6 @@ package proxy
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -35,6 +34,7 @@ import (
 	"github.com/spf13/pflag"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -61,8 +61,10 @@ const (
 	kvConnector               = "kv-connector"
 	ecConnector               = "ec-connector"
 	mooncakeBootstrapPortFlag = "mooncake-bootstrap-port"
-	p2pConnectorPortFlag      = "p2p-connector-port"
+	ecMooncakePortFlag        = "ec-mooncake-port"
+	ecMooncakePodIPFlag       = "ec-mooncake-pod-ip"
 	enableP2PPull             = "enable-p2p-pull"
+	forwardPromptTokenIDs     = "forward-prompt-token-ids"
 	enableSSRFProtection      = "enable-ssrf-protection"
 	enablePrefillerSampling   = "enable-prefiller-sampling"
 	enableTLS                 = "enable-tls"
@@ -77,10 +79,12 @@ const (
 	maxIdleConnsPerHost       = "max-idle-conns-per-host"
 	prefillMaxRetries         = "prefill-max-retries"
 	prefillRetryBackoff       = "prefill-retry-backoff"
+	prefillTimeout            = "prefill-timeout"
 	decodeChunkSize           = "decode-chunk-size"
 	inlineConfiguration       = "configuration"
 	configurationFile         = "configuration-file"
 	tracingFlag               = "tracing"
+	toolCallingTelemetryFlag  = "enable-tool-calling-telemetry"
 	metricsPort               = "metrics-port"
 	metricsCertDir            = "metrics-cert-dir"
 
@@ -88,14 +92,15 @@ const (
 	envInferencePool           = "INFERENCE_POOL"
 	envEnablePrefillerSampling = "ENABLE_PREFILLER_SAMPLING"
 	envMooncakeBootstrapPort   = "MOONCAKE_BOOTSTRAP_PORT"
-	envP2PConnectorPort        = "P2P_CONNECTOR_PORT"
+	envECMooncakePort          = "EC_MOONCAKE_PORT"
 
 	// Defaults
 	defaultPort                  = "8000"
 	defaultModelServerPort       = "8200"
 	defaultDataParallelSize      = 1
 	defaultMooncakeBootstrapPort = 8998
-	defaultP2PConnectorPort      = 7777
+	// defaultECMooncakePort matches the ec_port default of vLLM's ECTransferConfig.
+	defaultECMooncakePort = 14579
 
 	// defaultMoRIIOParallelDecodeWaitTimeout backstops the parallel WRITE
 	// dispatch: it bounds how long the decode request waits on the prefill outcome
@@ -112,32 +117,36 @@ const (
 
 // yamlConfiguration represents structure of YAML configuration for sidecar proxy
 type yamlConfiguration struct {
-	Port                    int      `json:"port,omitempty"`
-	ModelServerPort         int      `json:"model-server-port,omitempty"`
-	MooncakeBootstrapPort   int      `json:"mooncake-bootstrap-port,omitempty"`
-	P2PConnectorPort        int      `json:"p2p-connector-port,omitempty"`
-	DataParallelSize        int      `json:"data-parallel-size,omitempty"`
-	KVConnector             string   `json:"kv-connector,omitempty"`
-	ECConnector             string   `json:"ec-connector,omitempty"`
-	EnableSSRFProtection    *bool    `json:"enable-ssrf-protection,omitempty"`
-	EnablePrefillerSampling *bool    `json:"enable-prefiller-sampling,omitempty"`
-	EnableP2PPull           *bool    `json:"enable-p2p-pull,omitempty"`
-	SecureServing           *bool    `json:"secure-serving,omitempty"`
-	SecureProxy             *bool    `json:"secure-proxy,omitempty"`
-	CertPath                string   `json:"cert-path,omitempty"`
-	EnableTLS               []string `json:"enable-tls,omitempty"`
-	TLSInsecureSkipVerify   []string `json:"tls-insecure-skip-verify,omitempty"`
-	TLSMinVersion           string   `json:"tls-min-version,omitempty"`
-	TLSCipherSuites         []string `json:"tls-cipher-suites,omitempty"`
-	InferencePool           string   `json:"inference-pool,omitempty"`
-	PoolGroup               string   `json:"pool-group,omitempty"`
-	MaxIdleConnsPerHost     int      `json:"max-idle-conns-per-host,omitempty"`
-	PrefillMaxRetries       *int     `json:"prefill-max-retries,omitempty"`
-	PrefillRetryBackoff     string   `json:"prefill-retry-backoff,omitempty"`
-	DecodeChunkSize         int      `json:"decode-chunk-size,omitempty"`
-	Tracing                 *bool    `json:"tracing,omitempty"`
-	MetricsPort             int      `json:"metrics-port,omitempty"`
-	MetricsCertDir          string   `json:"metrics-cert-dir,omitempty"`
+	Port                       int      `json:"port,omitempty"`
+	ModelServerPort            int      `json:"model-server-port,omitempty"`
+	MooncakeBootstrapPort      int      `json:"mooncake-bootstrap-port,omitempty"`
+	ECMooncakePort             int      `json:"ec-mooncake-port,omitempty"`
+	ECMooncakePodIP            string   `json:"ec-mooncake-pod-ip,omitempty"`
+	DataParallelSize           int      `json:"data-parallel-size,omitempty"`
+	KVConnector                string   `json:"kv-connector,omitempty"`
+	ECConnector                string   `json:"ec-connector,omitempty"`
+	EnableSSRFProtection       *bool    `json:"enable-ssrf-protection,omitempty"`
+	EnablePrefillerSampling    *bool    `json:"enable-prefiller-sampling,omitempty"`
+	EnableP2PPull              *bool    `json:"enable-p2p-pull,omitempty"`
+	ForwardPromptTokenIDs      *bool    `json:"forward-prompt-token-ids,omitempty"`
+	SecureServing              *bool    `json:"secure-serving,omitempty"`
+	SecureProxy                *bool    `json:"secure-proxy,omitempty"`
+	CertPath                   string   `json:"cert-path,omitempty"`
+	EnableTLS                  []string `json:"enable-tls,omitempty"`
+	TLSInsecureSkipVerify      []string `json:"tls-insecure-skip-verify,omitempty"`
+	TLSMinVersion              string   `json:"tls-min-version,omitempty"`
+	TLSCipherSuites            []string `json:"tls-cipher-suites,omitempty"`
+	InferencePool              string   `json:"inference-pool,omitempty"`
+	PoolGroup                  string   `json:"pool-group,omitempty"`
+	MaxIdleConnsPerHost        int      `json:"max-idle-conns-per-host,omitempty"`
+	PrefillMaxRetries          *int     `json:"prefill-max-retries,omitempty"`
+	PrefillRetryBackoff        string   `json:"prefill-retry-backoff,omitempty"`
+	PrefillTimeout             string   `json:"prefill-timeout,omitempty"`
+	DecodeChunkSize            int      `json:"decode-chunk-size,omitempty"`
+	Tracing                    *bool    `json:"tracing,omitempty"`
+	EnableToolCallingTelemetry *bool    `json:"enable-tool-calling-telemetry,omitempty"`
+	MetricsPort                int      `json:"metrics-port,omitempty"`
+	MetricsCertDir             string   `json:"metrics-cert-dir,omitempty"`
 }
 
 // Options holds the CLI-facing configuration for the pd-sidecar proxy.
@@ -178,8 +187,9 @@ var (
 
 	// supportedECConnectors defines all valid E/P EC connector types
 	supportedECConnectors = map[string]struct{}{
-		constants.ECExampleConnector: {},
-		constants.ECConnectorNIXL:    {},
+		constants.ECExampleConnector:  {},
+		constants.ECConnectorNIXL:     {},
+		constants.ECConnectorMooncake: {},
 	}
 
 	// supportedTLSStages defines all valid stages for TLS configuration
@@ -190,7 +200,7 @@ var (
 	}
 
 	supportedKVConnectorNamesStr = strings.Join([]string{constants.KVConnectorNIXLV2, constants.KVConnectorSharedStorage, constants.KVConnectorSGLang, constants.KVConnectorMooncake, constants.KVConnectorOffloading}, ", ")
-	supportedECConnectorNamesStr = strings.Join([]string{constants.ECExampleConnector, constants.ECConnectorNIXL}, ", ")
+	supportedECConnectorNamesStr = strings.Join([]string{constants.ECExampleConnector, constants.ECConnectorNIXL, constants.ECConnectorMooncake}, ", ")
 
 	supportedTLSStageNamesStr = strings.Join([]string{prefillStage, decodeStage, encodeStage}, ", ")
 )
@@ -209,10 +219,10 @@ func NewOptions() *Options {
 		}
 	}
 
-	p2pConnectorPort := defaultP2PConnectorPort
-	if portStr := os.Getenv(envP2PConnectorPort); portStr != "" {
+	ecMooncakePort := defaultECMooncakePort
+	if portStr := os.Getenv(envECMooncakePort); portStr != "" {
 		if port, err := strconv.Atoi(portStr); err == nil {
-			p2pConnectorPort = port
+			ecMooncakePort = port
 		}
 	}
 
@@ -227,7 +237,8 @@ func NewOptions() *Options {
 			PrefillMaxRetries:       0,
 			PrefillRetryBackoff:     200 * time.Millisecond,
 			MooncakeBootstrapPort:   mooncakeBootstrapPort,
-			P2PConnectorPort:        p2pConnectorPort,
+			ECMooncakePort:          ecMooncakePort,
+			ECMooncakePodIP:         os.Getenv("POD_IP"),
 			PoolGroup:               routing.InferencePoolAPIGroup,
 			DecodeChunkSize:         0,
 			Tracing:                 false,
@@ -275,8 +286,12 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"the EC protocol between encoder and prefiller (for EPD mode). Supported: "+supportedECConnectorNamesStr+". Leave empty to skip encoder stage.")
 	fs.IntVar(&opts.MooncakeBootstrapPort, mooncakeBootstrapPortFlag, opts.MooncakeBootstrapPort,
 		"the port used to query the Mooncake bootstrap endpoint on prefill pods (only used with --kv-connector=mooncake)")
-	fs.IntVar(&opts.P2PConnectorPort, p2pConnectorPortFlag, opts.P2PConnectorPort,
-		"the prefiller's OffloadingConnector P2P tier listening port, injected as remote_port on the decode request; with --data-parallel-size > 1 this is the rank-0 port and rank r uses port+r (used with --kv-connector=offloading or --enable-p2p-pull)")
+	fs.IntVar(&opts.ECMooncakePort, ecMooncakePortFlag, opts.ECMooncakePort,
+		"the ec_port the EC consumer (prefiller, or the local decoder without a prefiller) listens on for Mooncake EC control (only used with --ec-connector=ec-mooncake)")
+	fs.StringVar(&opts.ECMooncakePodIP, ecMooncakePodIPFlag, opts.ECMooncakePodIP,
+		"the local decoder's address reachable from encoder pods, named to encoders as the EC consumer when a request has no prefiller. Defaults to the POD_IP env var (only used with --ec-connector=ec-mooncake)")
+	fs.BoolVar(&opts.ForwardPromptTokenIDs, forwardPromptTokenIDs, opts.ForwardPromptTokenIDs,
+		"Carry kv_transfer_params.prompt_token_ids onto prefill and decode requests. Only enable behind a gateway running the forward-prompt-token-ids EPP plugin.")
 	fs.BoolVar(&opts.EnableP2PPull, enableP2PPull, opts.EnableP2PPull,
 		"declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXL, i.e. engines run MultiConnector(NixlConnector + OffloadingConnector). Rejected with any other --kv-connector; offloading provides the tier natively without this flag.")
 	fs.BoolVar(&opts.SecureServing, secureServing, opts.SecureServing, "Serve the listener over TLS.")
@@ -288,8 +303,9 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.PoolGroup, poolGroup, opts.PoolGroup,
 		"Kubernetes resource group of the InferencePool this sidecar is associated with. "+
 			"Only `inference.networking.k8s.io` is currently supported.")
-	fs.IntVar(&opts.DecodeChunkSize, decodeChunkSize, opts.DecodeChunkSize, "enables chunked decode mode when > 0; value is the token budget per chunk. For best performance should be a multiple of the block size.")
+	fs.IntVar(&opts.DecodeChunkSize, decodeChunkSize, opts.DecodeChunkSize, "Deprecated: chunked decode will be removed in a future release. Enables chunked decode mode when > 0; value is the token budget per chunk. For best performance should be a multiple of the block size.")
 	fs.BoolVar(&opts.Tracing, tracingFlag, opts.Tracing, "Enable OpenTelemetry tracing")
+	fs.BoolVar(&opts.EnableToolCallingTelemetry, toolCallingTelemetryFlag, opts.EnableToolCallingTelemetry, "Enable tool-calling request telemetry")
 	fs.IntVar(&opts.MetricsPort, metricsPort, opts.MetricsPort, "Port for the Prometheus /metrics endpoint (exposes the moriio_dns_* and llm_d_disagg_sidecar_* counters). 0 (the default) disables it. Takes precedence over the MORIIO_METRICS_ADDR env var.")
 	fs.StringVar(&opts.MetricsCertDir, metricsCertDir, opts.MetricsCertDir, "Directory with tls.crt and tls.key for the metrics endpoint. Empty serves metrics over plain HTTP. Independent of --secure-serving and --cert-path, which apply to the serving listener.")
 
@@ -353,6 +369,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.MaxIdleConnsPerHost, "max-idle-conns-per-host", opts.MaxIdleConnsPerHost, "max idle keep-alive connections per host for reverse proxy transports; set to at least the expected concurrency")
 	fs.IntVar(&opts.PrefillMaxRetries, prefillMaxRetries, opts.PrefillMaxRetries, "max retry attempts when a prefill request fails with a 5xx error; 0 means no retries (default)")
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
+	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
 	fs.StringVar(&opts.inlineConfiguration, inlineConfiguration, "", "Sidecar configuration in YAML provided as inline specification. Example `--configuration={port: 8085, model-server-port: 8203}. Inline configuration and file configuration are mutually exclusive.`")
 	fs.StringVar(&opts.fileConfiguration, configurationFile, "", "Path to file which contains sidecar configuration in YAML. Example `--configuration-file=/etc/config/sidecar-config.yaml`. Inline configuration and file configuration are mutually exclusive.")
 }
@@ -365,45 +382,6 @@ func validateStages(stages []string, supportedStages map[string]struct{}, flagNa
 		}
 	}
 	return nil
-}
-
-var tlsVersions = map[string]uint16{
-	"VersionTLS10": tls.VersionTLS10,
-	"VersionTLS11": tls.VersionTLS11,
-	"VersionTLS12": tls.VersionTLS12,
-	"VersionTLS13": tls.VersionTLS13,
-}
-
-func parseTLSVersion(version string) (uint16, error) {
-	value, ok := tlsVersions[version]
-	if !ok {
-		return 0, fmt.Errorf("unknown TLS version %q; supported values: VersionTLS12, VersionTLS13", version)
-	}
-	if value < tls.VersionTLS12 {
-		return 0, fmt.Errorf("tls-min-version %q is below the TLS 1.2 minimum; supported values: VersionTLS12, VersionTLS13", version)
-	}
-	return value, nil
-}
-
-func parseCipherSuites(names []string) ([]uint16, error) {
-	byName := make(map[string]uint16)
-	for _, cipherSuite := range tls.CipherSuites() {
-		byName[cipherSuite.Name] = cipherSuite.ID
-	}
-
-	values := make([]uint16, 0, len(names))
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		value, ok := byName[name]
-		if !ok {
-			return nil, fmt.Errorf("unknown cipher suite %q", name)
-		}
-		values = append(values, value)
-	}
-	return values, nil
 }
 
 // Complete performs post-processing of parsed command-line arguments.
@@ -434,27 +412,22 @@ func (opts *Options) Complete() error {
 	opts.InsecureSkipVerifyForPrefiller = slices.Contains(opts.tlsInsecureSkipVerify, prefillStage)
 	opts.InsecureSkipVerifyForEncoder = slices.Contains(opts.tlsInsecureSkipVerify, encodeStage)
 	opts.InsecureSkipVerifyForDecoder = slices.Contains(opts.tlsInsecureSkipVerify, decodeStage)
-	if opts.tlsMinVersion != "" {
-		version, err := parseTLSVersion(opts.tlsMinVersion)
-		if err != nil {
-			return fmt.Errorf("invalid %s %q: %w", tlsMinVersion, opts.tlsMinVersion, err)
-		}
-		opts.TLSMinVersion = version
+	version, err := tlsutil.ParseTLSVersion(opts.tlsMinVersion)
+	if err != nil {
+		return err
 	}
-	if len(opts.tlsCipherSuites) > 0 {
-		suites, err := parseCipherSuites(opts.tlsCipherSuites)
-		if err != nil {
-			return fmt.Errorf("invalid %s: %w", tlsCipherSuites, err)
-		}
-		opts.TLSCipherSuites = suites
+	opts.TLSMinVersion = version
+	suites, err := tlsutil.ParseCipherSuites(opts.tlsCipherSuites)
+	if err != nil {
+		return err
 	}
+	opts.TLSCipherSuites = suites
 
 	// Compute Config.DecoderURL from modelServerPort and decoder TLS setting
 	scheme := "http"
 	if opts.UseTLSForDecoder {
 		scheme = schemeHTTPS
 	}
-	var err error
 	opts.DecoderURL, err = url.Parse(scheme + "://localhost:" + opts.modelServerPort)
 	if err != nil {
 		return fmt.Errorf("failed to parse target URL: %w", err)
@@ -691,6 +664,9 @@ func (opts *Options) Validate() error {
 	if opts.PrefillMaxRetries > 0 && opts.PrefillRetryBackoff <= 0 {
 		return fmt.Errorf("--prefill-retry-backoff must be positive when --prefill-max-retries > 0, got %v", opts.PrefillRetryBackoff)
 	}
+	if opts.PrefillTimeout < 0 {
+		return fmt.Errorf("--prefill-timeout must be non-negative (0 means no timeout), got %v", opts.PrefillTimeout)
+	}
 
 	// Validate chunked decode
 	if opts.DecodeChunkSize < 0 {
@@ -702,15 +678,16 @@ func (opts *Options) Validate() error {
 		return fmt.Errorf("--mooncake-bootstrap-port must be between 1 and 65535, got %d", opts.MooncakeBootstrapPort)
 	}
 
-	// Validate P2P connector port
-	if opts.P2PConnectorPort < 1 || opts.P2PConnectorPort > 65535 {
-		return fmt.Errorf("--p2p-connector-port must be between 1 and 65535, got %d", opts.P2PConnectorPort)
-	}
-	// The injected port is offset by the target's DP rank, so the highest
-	// rank's port must stay in range too.
-	if opts.DataParallelSize > 1 && opts.P2PConnectorPort+opts.DataParallelSize-1 > 65535 {
-		return fmt.Errorf("--p2p-connector-port %d plus data-parallel rank %d exceeds 65535",
-			opts.P2PConnectorPort, opts.DataParallelSize-1)
+	if opts.ECConnector == constants.ECConnectorMooncake {
+		if opts.ECMooncakePort < 1 || opts.ECMooncakePort > 65535 {
+			return fmt.Errorf("--ec-mooncake-port must be between 1 and 65535, got %d", opts.ECMooncakePort)
+		}
+		// vLLM offsets each DP rank's control port by data_parallel_index *
+		// tensor_parallel_size, which the sidecar cannot derive.
+		if opts.DataParallelSize > 1 {
+			return fmt.Errorf("--ec-connector=%s does not support --data-parallel-size > 1, got %d",
+				constants.ECConnectorMooncake, opts.DataParallelSize)
+		}
 	}
 
 	// --enable-p2p-pull composes the OffloadingConnector P2P tier alongside NIXL
@@ -804,8 +781,11 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.MooncakeBootstrapPort != 0 && !opts.isFlagSet(mooncakeBootstrapPortFlag) {
 		opts.MooncakeBootstrapPort = cfg.MooncakeBootstrapPort
 	}
-	if cfg.P2PConnectorPort != 0 && !opts.isFlagSet(p2pConnectorPortFlag) {
-		opts.P2PConnectorPort = cfg.P2PConnectorPort
+	if cfg.ECMooncakePort != 0 && !opts.isFlagSet(ecMooncakePortFlag) {
+		opts.ECMooncakePort = cfg.ECMooncakePort
+	}
+	if cfg.ECMooncakePodIP != "" && !opts.isFlagSet(ecMooncakePodIPFlag) {
+		opts.ECMooncakePodIP = cfg.ECMooncakePodIP
 	}
 	if cfg.DataParallelSize != 0 && !opts.isFlagSet(dataParallelSize) {
 		opts.DataParallelSize = cfg.DataParallelSize
@@ -829,6 +809,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.EnableP2PPull != nil && !opts.isFlagSet(enableP2PPull) {
 		opts.EnableP2PPull = *cfg.EnableP2PPull
+	}
+	if cfg.ForwardPromptTokenIDs != nil && !opts.isFlagSet(forwardPromptTokenIDs) {
+		opts.ForwardPromptTokenIDs = *cfg.ForwardPromptTokenIDs
 	}
 
 	if !opts.isSecureServingFlagSet() {
@@ -874,6 +857,15 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 			opts.PrefillRetryBackoff = d
 		}
 	}
+	if cfg.PrefillTimeout != "" && !opts.isFlagSet(prefillTimeout) {
+		d, err := time.ParseDuration(cfg.PrefillTimeout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
+				prefillTimeout, cfg.PrefillTimeout, err, opts.PrefillTimeout)
+		} else {
+			opts.PrefillTimeout = d
+		}
+	}
 	if cfg.DecodeChunkSize != 0 && !opts.isFlagSet(decodeChunkSize) {
 		opts.DecodeChunkSize = cfg.DecodeChunkSize
 	}
@@ -885,6 +877,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.Tracing != nil && !opts.isFlagSet(tracingFlag) {
 		opts.Tracing = *cfg.Tracing
+	}
+	if cfg.EnableToolCallingTelemetry != nil && !opts.isFlagSet(toolCallingTelemetryFlag) {
+		opts.EnableToolCallingTelemetry = *cfg.EnableToolCallingTelemetry
 	}
 }
 

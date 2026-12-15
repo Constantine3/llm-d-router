@@ -19,8 +19,10 @@ package server
 
 import (
 	"crypto/tls"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +39,142 @@ const (
 	testPoolName   = "test-pool"
 	testConfigFile = "fake-config.yaml"
 )
+
+func TestRequestBodyMemoryLimitOption(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    int64
+		wantErr bool
+	}{
+		{value: "128MiB", want: 128 << 20},
+		{value: "0", wantErr: true},
+		{value: "-1Mi", wantErr: true},
+		{value: "invalid", wantErr: true},
+		{value: "10Ei", wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			opts := NewOptions()
+			flags := pflag.NewFlagSet("request-body-budget", pflag.ContinueOnError)
+			opts.AddFlags(flags)
+			require.NoError(t, flags.Parse([]string{"--request-body-memory-limit", tc.value}))
+			err := opts.Complete()
+			if err == nil {
+				err = opts.Validate()
+			}
+			if tc.wantErr {
+				require.ErrorContains(t, err, "request-body-memory-limit")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.RequestBodyMemoryLimit)
+		})
+	}
+}
+
+func TestRequestBodyMemoryLimitDefaultFromGOMEMLIMIT(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	for _, tc := range []struct {
+		name        string
+		goMemLimit  int64
+		wantBudget  int64
+		wantMaxBody int
+	}{
+		{name: "unset falls back to 256MiB", goMemLimit: math.MaxInt64, wantBudget: 256 << 20, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "512MiB pod clamps default max body to half budget", goMemLimit: 512 << 20, wantBudget: 32 << 20, wantMaxBody: 16 << 20},
+		{name: "1GiB pod keeps 32MiB default max body", goMemLimit: 1 << 30, wantBudget: 64 << 20, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "16GiB pod", goMemLimit: 16 << 30, wantBudget: 1 << 30, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "128MiB pod clamps default max body", goMemLimit: 128 << 20, wantBudget: 8 << 20, wantMaxBody: 4 << 20},
+		{name: "tiny GOMEMLIMIT keeps minimum 1 byte cap", goMemLimit: 16, wantBudget: 1, wantMaxBody: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			debug.SetMemoryLimit(tc.goMemLimit)
+			opts := NewOptions()
+			require.Equal(t, tc.wantBudget, opts.RequestBodyMemoryLimit)
+			require.Equal(t, tc.wantMaxBody, opts.MaxRequestBodySize)
+		})
+	}
+
+	t.Run("explicit memory limit restores default max body after small GOMEMLIMIT", func(t *testing.T) {
+		debug.SetMemoryLimit(128 << 20)
+		opts := NewOptions()
+		flags := pflag.NewFlagSet("override", pflag.ContinueOnError)
+		opts.AddFlags(flags)
+		require.NoError(t, flags.Parse([]string{"--request-body-memory-limit", "128MiB"}))
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+		require.EqualValues(t, 128<<20, opts.RequestBodyMemoryLimit)
+		require.Equal(t, DefaultMaxRequestBodySize, opts.MaxRequestBodySize)
+	})
+}
+
+func TestRequestBodyTimeoutOption(t *testing.T) {
+	opts := NewOptions()
+	require.Equal(t, DefaultRequestBodyTimeout, opts.RequestBodyTimeout)
+
+	for _, tc := range []struct {
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{value: "5s", want: 5 * time.Second},
+		{value: "0", want: 0},
+		{value: "-1s", wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			opts := NewOptions()
+			flags := pflag.NewFlagSet("request-body-timeout", pflag.ContinueOnError)
+			opts.AddFlags(flags)
+			require.NoError(t, flags.Parse([]string{"--request-body-timeout", tc.value}))
+			require.NoError(t, opts.Complete())
+			err := opts.Validate()
+			if tc.wantErr {
+				require.ErrorContains(t, err, "request-body-timeout")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.RequestBodyTimeout)
+		})
+	}
+}
+
+func TestGRPCReceiveWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bodyLimit  int64
+		wantStream int32
+		wantConn   int32
+	}{
+		{name: "tiny budget clamps to floor", bodyLimit: 512 << 10, wantStream: 256 << 10, wantConn: 256 << 10},
+		{name: "512MiB pod (32MiB budget)", bodyLimit: 32 << 20, wantStream: 1 << 20, wantConn: 4 << 20},
+		{name: "16GiB pod (1GiB budget)", bodyLimit: 1 << 30, wantStream: 1 << 20, wantConn: 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStream, gotConn := grpcReceiveWindows(tc.bodyLimit)
+			require.Equal(t, tc.wantStream, gotStream)
+			require.Equal(t, tc.wantConn, gotConn)
+		})
+	}
+}
+
+func TestToolCallingTelemetryOption(t *testing.T) {
+	opts := NewOptions()
+	require.False(t, opts.EnableToolCallingTelemetry)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--enable-tool-calling-telemetry"}))
+	require.True(t, opts.EnableToolCallingTelemetry)
+}
+
+func TestTraceBaggageKeysOption(t *testing.T) {
+	opts := NewOptions()
+	require.Empty(t, opts.TraceBaggageKeys)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--trace-baggage-keys=workload.id,task.id"}))
+	require.Equal(t, []string{"workload.id", "task.id"}, opts.TraceBaggageKeys)
+}
 
 // TestEndpointTargetPorts
 func TestEndpointTargetPorts(t *testing.T) {
@@ -241,6 +379,61 @@ func TestGRPCFlags(t *testing.T) {
 			}
 			if opts.GRPCMaxSendMsgSize != tt.expectedMaxSendSize {
 				t.Errorf("GRPCMaxSendMsgSize mismatch: got %v, want %v", opts.GRPCMaxSendMsgSize, tt.expectedMaxSendSize)
+			}
+		})
+	}
+}
+
+func TestMaxRequestBodySizeFlag(t *testing.T) {
+	prev := debug.SetMemoryLimit(math.MaxInt64)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	tests := []struct {
+		name        string
+		args        []string
+		want        int
+		expectError bool
+	}{
+		{name: "Default is 32MiB", want: DefaultMaxRequestBodySize},
+		{name: "Zero disables cap", args: []string{"--max-request-body-size", "0"}, want: 0},
+		{name: "Raw integer", args: []string{"--max-request-body-size", "1048576"}, want: 1048576},
+		{name: "Binary unit with B suffix", args: []string{"--max-request-body-size", "64MiB"}, want: 64 << 20},
+		{name: "Decimal unit", args: []string{"--max-request-body-size", "64M"}, want: 64000000},
+		{name: "Exceeds memory limit", args: []string{"--max-request-body-size", "128MiB", "--request-body-memory-limit", "64MiB"}, expectError: true},
+		{name: "Explicit max body up to memory limit", args: []string{"--max-request-body-size", "16MiB", "--request-body-memory-limit", "16MiB"}, want: 16 << 20},
+		{name: "Small memory limit clamps default max body to half", args: []string{"--request-body-memory-limit", "16MiB"}, want: 8 << 20},
+		{name: "Large grpc receive size works with default budget", args: []string{"--grpc-max-recv-msg-size", "200MiB"}, want: DefaultMaxRequestBodySize},
+		{name: "Invalid unit", args: []string{"--max-request-body-size", "64invalid"}, expectError: true},
+		{name: "Negative", args: []string{"--max-request-body-size", "-1Mi"}, expectError: true},
+		{name: "Overflow", args: []string{"--max-request-body-size", "10Ei"}, expectError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := pflag.NewFlagSet(tt.name, pflag.ContinueOnError)
+			opts := NewOptions()
+			opts.AddFlags(fs)
+
+			argv := append([]string{"--pool-name", testPoolName, "--config-file", testConfigFile}, tt.args...)
+			if err := fs.Parse(argv); err != nil {
+				t.Fatalf("Failed to parse flags: %v", err)
+			}
+
+			err := opts.Complete()
+			if err == nil {
+				err = opts.Validate()
+			}
+			if tt.expectError {
+				if err == nil {
+					t.Fatalf("Expected Complete() or Validate() to fail, but it succeeded")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Complete/Validate failed unexpectedly with error: %v", err)
+			}
+			if opts.MaxRequestBodySize != tt.want {
+				t.Errorf("MaxRequestBodySize mismatch: got %v, want %v", opts.MaxRequestBodySize, tt.want)
 			}
 		})
 	}
@@ -458,6 +651,43 @@ func TestValidateConfigFlagsMutuallyExclusive(t *testing.T) {
 	}
 }
 
+func TestValidateWithoutPoolNameOrEndpointSelector(t *testing.T) {
+	opts := NewOptions()
+	opts.AddFlags(pflag.NewFlagSet("pool-selector", pflag.ContinueOnError))
+	opts.ConfigFile = testConfigFile
+	require.NoError(t, opts.Validate(), "file discovery runs without pool-name or endpoint-selector")
+}
+
+func TestValidateWatchConfigFile(t *testing.T) {
+	tests := []struct {
+		name       string
+		configFile string
+		configText string
+		wantErr    bool
+	}{
+		{name: "config file", configFile: testConfigFile},
+		{name: "missing config file", wantErr: true},
+		{name: "config text", configText: "fake: config", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tt.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.ConfigFile = tt.configFile
+			opts.ConfigText = tt.configText
+			opts.WatchConfigFile = true
+			err := opts.Validate()
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "watch-config-file")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestMetricsMTLSFlags(t *testing.T) {
 	fs := pflag.NewFlagSet("metrics-mtls", pflag.ContinueOnError)
 	opts := NewOptions()
@@ -504,6 +734,63 @@ func TestValidateMetricsMTLS(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
+}
+
+// The serving-listener client CA mirrors the metrics one: it is only
+// meaningful with TLS on, and Complete parses it so a bad file fails startup.
+func TestClientCAFile(t *testing.T) {
+	validCA := writeCAFile(t)
+	badPEM := filepath.Join(t.TempDir(), "bad.crt")
+	require.NoError(t, os.WriteFile(badPEM, []byte("not a pem"), 0o600))
+
+	t.Run("flag", func(t *testing.T) {
+		opts := NewOptions()
+		fs := pflag.NewFlagSet("flag", pflag.ContinueOnError)
+		opts.AddFlags(fs)
+		require.NoError(t, fs.Parse([]string{"--pool-name", testPoolName, "--client-ca-file", validCA}))
+		require.Equal(t, validCA, opts.ClientCAFile)
+	})
+
+	t.Run("requires secure serving", func(t *testing.T) {
+		opts := NewOptions()
+		opts.AddFlags(pflag.NewFlagSet("validate", pflag.ContinueOnError))
+		opts.PoolName = testPoolName
+		opts.ClientCAFile = validCA
+		opts.SecureServing = false
+		require.ErrorIs(t, opts.Validate(), errClientCARequiresSecureServing)
+		opts.SecureServing = true
+		require.NoError(t, opts.Validate())
+	})
+
+	t.Run("complete", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			path    string
+			wantErr error
+		}{
+			{name: "valid CA", path: validCA},
+			{name: "missing file", path: filepath.Join(t.TempDir(), "missing.crt"), wantErr: errReadClientCA},
+			{name: "not a certificate", path: badPEM, wantErr: errNoValidClientCA},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := NewOptions()
+				opts.AddFlags(pflag.NewFlagSet(tc.name, pflag.ContinueOnError))
+				opts.ClientCAFile = tc.path
+				err := opts.Complete()
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					require.Nil(t, opts.ClientCAPool())
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, opts.ClientCAPool())
+			})
+		}
+		empty := NewOptions()
+		empty.AddFlags(pflag.NewFlagSet("empty", pflag.ContinueOnError))
+		require.NoError(t, empty.Complete())
+		require.Nil(t, empty.ClientCAPool(), "no flag means no client certificate requirement")
+	})
 }
 
 func TestCompleteMetricsCertFiles(t *testing.T) {
@@ -557,6 +844,11 @@ func TestTLSMinVersionFlag(t *testing.T) {
 			wantErrContains: "unknown TLS version",
 		},
 		{
+			name:            "lowercase versiontls12",
+			args:            []string{"--tls-min-version", "versiontls12"},
+			wantErrContains: "unknown TLS version",
+		},
+		{
 			name:            "VersionTLS10",
 			args:            []string{"--tls-min-version", "VersionTLS10"},
 			wantErrContains: "below the TLS 1.2 minimum",
@@ -589,10 +881,10 @@ func TestTLSMinVersionFlag(t *testing.T) {
 
 func TestTLSCipherSuitesFlag(t *testing.T) {
 	tests := []struct {
-		name       string
-		args       []string
-		wantSuites []uint16
-		wantErr    bool
+		name            string
+		args            []string
+		wantSuites      []uint16
+		wantErrContains string
 	}{
 		{
 			name: "single cipher",
@@ -610,14 +902,53 @@ func TestTLSCipherSuitesFlag(t *testing.T) {
 			},
 		},
 		{
+			name:       "leading space",
+			args:       []string{"--tls-cipher-suites", " TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+			wantSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			name: "space after comma",
+			args: []string{"--tls-cipher-suites", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+			wantSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			},
+		},
+		{
+			name:       "trailing comma",
+			args:       []string{"--tls-cipher-suites", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,"},
+			wantSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			// Stays nil so tls.Config falls back to its defaults; a non-nil empty slice would disable every TLS 1.2 suite.
+			name:       "only empty elements",
+			args:       []string{"--tls-cipher-suites=,"},
+			wantSuites: nil,
+		},
+		{
 			name:       "not set",
 			args:       []string{},
 			wantSuites: nil,
 		},
 		{
-			name:    "unknown cipher",
-			args:    []string{"--tls-cipher-suites", "FAKE_CIPHER_SUITE"},
-			wantErr: true,
+			name:       "legacy CHACHA20 alias",
+			args:       []string{"--tls-cipher-suites", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305"},
+			wantSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		},
+		{
+			name:            "unknown cipher",
+			args:            []string{"--tls-cipher-suites", "FAKE_CIPHER_SUITE"},
+			wantErrContains: "invalid tls-cipher-suites: Cipher suite FAKE_CIPHER_SUITE not supported or doesn't exist",
+		},
+		{
+			name:            "insecure cipher",
+			args:            []string{"--tls-cipher-suites", "TLS_RSA_WITH_RC4_128_SHA"},
+			wantErrContains: `invalid tls-cipher-suites: insecure cipher suite "TLS_RSA_WITH_RC4_128_SHA"`,
+		},
+		{
+			name:            "insecure cipher among secure ones",
+			args:            []string{"--tls-cipher-suites", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"},
+			wantErrContains: `invalid tls-cipher-suites: insecure cipher suite "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"`,
 		},
 	}
 	for _, tt := range tests {
@@ -630,39 +961,14 @@ func TestTLSCipherSuitesFlag(t *testing.T) {
 			require.NoError(t, fs.Parse(argv))
 
 			err := opts.Complete()
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErrContains != "" {
+				require.ErrorContains(t, err, tt.wantErrContains)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, tt.wantSuites, opts.TLSCipherSuiteValues())
 		})
 	}
-}
-
-func TestParseTLSVersion(t *testing.T) {
-	for name, want := range tlsVersions {
-		got, err := parseTLSVersion(name)
-		require.NoError(t, err, name)
-		require.Equal(t, want, got, name)
-	}
-	_, err := parseTLSVersion("invalid")
-	require.Error(t, err)
-}
-
-func TestParseCipherSuites(t *testing.T) {
-	ids, err := parseCipherSuites([]string{
-		"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
-		"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
-	})
-	require.NoError(t, err)
-	require.Equal(t, []uint16{
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-	}, ids)
-
-	_, err = parseCipherSuites([]string{"BOGUS"})
-	require.Error(t, err)
 }
 
 func TestValidatePoolGroupFlag(t *testing.T) {

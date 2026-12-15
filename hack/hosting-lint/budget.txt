@@ -6,5 +6,5 @@
 # product-only (no check reads pull request text or commit trailers): upstream's
 # ci-signed-commits.yaml (128 lines) and release-notes-validate.yaml (66 lines) are deleted,
 # and a deletion counts as the lines it removes. The rest of the change is 414 lines.
-upstream_base = b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92
+upstream_base = 16d145f3078621f2ed4a7b795259be4692c58505
 max_changed_upstream_lines = 610

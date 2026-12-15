@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -58,8 +60,18 @@ func (r *Runner) assembleDirector(ctx context.Context, opts *runserver.Options, 
 	// EndpointPickerConfig.flowControl still apply.
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, controlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates)
-	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig)
+	// TODO(v1.1.0-hosting): v1.1.0 added the cross-replica scope and pool-name arguments below.
+	// This function is still a copy of runWithFileDiscovery (v1.1.0 runner.go), which drifted:
+	// it now also uses r.newRuntimeScheduler, errSchedulerConfigMissing, a wrapped stability
+	// error and provisionObjectiveBands. Re-apply the v1.0.0-blis.7 runner.go:1240-1243 hook
+	// (call assembleDirector from runWithFileDiscovery) so both paths run one implementation.
+	pool, err := ds.PoolGet()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	scope := types.NamespacedName{Name: pool.Name, Namespace: pool.Namespace}.String()
+	endpointCandidates, admissionController, controlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, scope)
+	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, pool.Name)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
 	}

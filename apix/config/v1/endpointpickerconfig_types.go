@@ -63,6 +63,12 @@ type EndpointPickerConfig struct {
 	// +optional
 	// RequestHandler specifies the handling logic used by the EPP to process incoming requests.
 	RequestHandler *RequestHandlerConfig `json:"requestHandler,omitempty"`
+
+	// +optional
+	// Metrics configures the EPP's own metric collectors. These are process-wide
+	// and are built once at startup, so they are configured here rather than on a
+	// plugin.
+	Metrics *MetricsConfig `json:"metrics,omitempty"`
 }
 
 func (cfg EndpointPickerConfig) String() string {
@@ -84,6 +90,9 @@ func (cfg EndpointPickerConfig) String() string {
 	}
 	if cfg.RequestHandler != nil {
 		parts = append(parts, fmt.Sprintf("RequestHandler: %v", cfg.RequestHandler))
+	}
+	if cfg.Metrics != nil {
+		parts = append(parts, fmt.Sprintf("Metrics: %v", cfg.Metrics))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
@@ -223,6 +232,7 @@ type DataLayerConfig struct {
 	// CrossReplica groups the settings that publish local per-endpoint state to
 	// other EPP replicas and read theirs back. If omitted, no cross-replica syncer
 	// is used and plugins that read cross-replica state fall back to local data.
+	// Independent of flowControl.crossReplica.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
@@ -234,7 +244,7 @@ func (dlc *DataLayerConfig) String() string {
 		dlc.Sources, dlc.Discovery, dlc.CrossReplica)
 }
 
-// CrossReplicaConfig configures publication of local per-endpoint state to peer EPP replicas.
+// CrossReplicaConfig configures publication of local state to peer EPP replicas.
 type CrossReplicaConfig struct {
 	// +optional
 	// SyncerPluginRef names the plugin instance to use as the cross-EPP cross-replica
@@ -246,8 +256,9 @@ type CrossReplicaConfig struct {
 	// the datalayer polling interval. If omitted, a default is used.
 	SyncInterval *metav1.Duration `json:"syncInterval,omitempty"`
 	// +optional
-	// PublishTimeout bounds one endpoint publish, including all concurrent
-	// contributor writes. If omitted, a default is used.
+	// PublishTimeout bounds one endpoint publish (shared by its concurrent
+	// contributor writes), or one batch chunk per contributor when the syncer
+	// supports batching. If omitted, a default is used.
 	PublishTimeout *metav1.Duration `json:"publishTimeout,omitempty"`
 }
 
@@ -362,6 +373,24 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	// BodyFieldsSanitizationPolicyStrip removes caller-supplied router-owned
+	// body fields (default).
+	BodyFieldsSanitizationPolicyStrip BodyFieldsSanitizationPolicy = "strip"
+	// BodyFieldsSanitizationPolicyReject rejects external text-route requests
+	// carrying caller-supplied router-owned body fields with 400 Bad Request,
+	// and strips transfer fields on other non-render routes.
+	BodyFieldsSanitizationPolicyReject BodyFieldsSanitizationPolicy = "reject"
+	// BodyFieldsSanitizationPolicyTrustCaller preserves caller-supplied fields
+	// when a trusted ingress sits in front of the component.
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -375,6 +404,68 @@ type RequestHandlerConfig struct {
 	// backend's native priority scheduler can consume it. It is off by default:
 	// when disabled the request body is forwarded unchanged.
 	PropagatePriority bool `json:"propagatePriority,omitempty"`
+
+	// +optional
+	// ComposeFairnessIDs, when true, lets the EPP combine a request's
+	// fairness-ID header (the tenant identity) with its agent-identity attribute
+	// (the session identity) into a single "<tenant>/<session>" flow key. It is
+	// off by default: the fairness-ID header wins and the session identity does
+	// not key the flow. When enabled, "%" and "/" in the header are
+	// percent-encoded so the tenant part stays unambiguous.
+	ComposeFairnessIDs bool `json:"composeFairnessIDs,omitempty"`
+
+	// +optional
+	// RequestStreamUsage, when true, lets the EPP add
+	// stream_options.include_usage to a streamed OpenAI chat completions or
+	// completions request that does not ask for usage, so the model server
+	// reports the token usage that the EPP's token metrics and usage-reading
+	// plugins depend on. The EPP removes the usage-only frame this adds from the
+	// response before it reaches the client. It is off by default: when disabled
+	// the request body is forwarded unchanged.
+	RequestStreamUsage bool `json:"requestStreamUsage,omitempty"`
+
+	// +optional
+	// ForwardInputControlHeaders, when true, lets the EPP pass the client's
+	// input-control headers (objective, fairness ID, TTL, ...) to the chosen
+	// endpoint unchanged instead of stripping them. Set it only on a multi-cluster
+	// hub, whose endpoints are cluster EPPs that apply those headers themselves.
+	// It is off by default: a model server has no use for them.
+	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
+
+	// +optional
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	//
+	// - "strip" (default): removes those fields on external text routes and
+	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	// - "reject": rejects external text-route requests carrying any of those
+	//   fields with 400 Bad Request, and strips transfer fields on other
+	//   non-render routes.
+	// - "trustCaller": preserves caller-supplied fields. Enable this only when a
+	//   trusted ingress component such as the Coordinator sits in front of the
+	//   EPP and sanitizes external client requests.
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
+
+	// +optional
+	// DataProducers lists DataProducer plugins that run during request
+	// handling, on the located endpoints before screeners. A DataProducer not
+	// listed runs on the screened endpoints before admission and scheduling,
+	// unless a screener or a listed producer consumes its data, directly or
+	// through other producers; such a producer runs before screeners too.
+	//
+	// Each producer instance runs once per request, in one of the two phases;
+	// producers do not run per scheduling profile. Data a producer writes
+	// during request handling stays on the request and its endpoints, so
+	// screeners, the remaining producers, admitters, and scheduling profile
+	// plugins such as filters and scorers all read it from that one run, on the
+	// endpoints the screeners keep. To also produce the data after screening,
+	// configure a second instance under another name. That instance stays in
+	// the later phase only if its data key differs from the listed instance's,
+	// for example a key scoped by producer name as approx-prefix-cache-producer
+	// uses, because every producer of a key that a screener or a listed
+	// producer consumes runs before screeners.
+	DataProducers []DataProducerConfig `json:"dataProducers,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -392,6 +483,25 @@ func (rhc *RequestHandlerConfig) String() string {
 	if rhc.PropagatePriority {
 		parts = append(parts, "PropagatePriority: true")
 	}
+	if rhc.ComposeFairnessIDs {
+		parts = append(parts, "ComposeFairnessIDs: true")
+	}
+	if rhc.RequestStreamUsage {
+		parts = append(parts, "RequestStreamUsage: true")
+	}
+	if rhc.ForwardInputControlHeaders {
+		parts = append(parts, "ForwardInputControlHeaders: true")
+	}
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
+	}
+	if len(rhc.DataProducers) > 0 {
+		producerStrs := make([]string, len(rhc.DataProducers))
+		for i := range rhc.DataProducers {
+			producerStrs[i] = rhc.DataProducers[i].String()
+		}
+		parts = append(parts, fmt.Sprintf("DataProducers: [%s]", strings.Join(producerStrs, ", ")))
+	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
 
@@ -400,6 +510,54 @@ func (pc *ParserConfig) String() string {
 		return nilString
 	}
 	return fmt.Sprintf("{PluginRef: %s}", pc.PluginRef)
+}
+
+// MetricsConfig configures the EPP's own metrics. The histograms it covers are
+// process-wide singletons created once during metric registration, so the
+// settings here are read before that registration and cannot be changed later.
+type MetricsConfig struct {
+	// +optional
+	// RequestTPOTBuckets overrides the bucket edges, in seconds, of the
+	// request_streaming_tpot_seconds histogram. Omitted or empty keeps the
+	// built-in edges. Edges must be finite, positive and strictly increasing;
+	// the +Inf bucket is implicit. Every added edge is one more time series per
+	// label combination.
+	RequestTPOTBuckets []float64 `json:"requestTPOTBuckets,omitempty"`
+
+	// +optional
+	// RequestITLBuckets overrides the bucket edges, in seconds, of the
+	// request_streaming_itl_seconds histogram, under the same rules and the same
+	// cardinality cost as RequestTPOTBuckets.
+	RequestITLBuckets []float64 `json:"requestITLBuckets,omitempty"`
+}
+
+func (mc *MetricsConfig) String() string {
+	var parts []string
+	if len(mc.RequestTPOTBuckets) > 0 {
+		parts = append(parts, fmt.Sprintf("RequestTPOTBuckets: %v", mc.RequestTPOTBuckets))
+	}
+	if len(mc.RequestITLBuckets) > 0 {
+		parts = append(parts, fmt.Sprintf("RequestITLBuckets: %v", mc.RequestITLBuckets))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// DataProducerConfig names a DataProducer plugin that runs during request
+// handling, before screeners.
+type DataProducerConfig struct {
+	// +required
+	// +kubebuilder:validation:Required
+	// PluginRef specifies a particular Plugin instance, by the name of an entry
+	// of the Plugins defined in the configuration's Plugins section. The plugin
+	// must implement DataProducer.
+	PluginRef string `json:"pluginRef"`
+}
+
+func (dpc *DataProducerConfig) String() string {
+	if dpc == nil {
+		return nilString
+	}
+	return fmt.Sprintf("{PluginRef: %s}", dpc.PluginRef)
 }
 
 // ParserConfig contains the configuration for a parser.
@@ -510,6 +668,14 @@ type FlowControlConfig struct {
 	// saturation detector. See docs/flow-control-eviction.md.
 	// Defaults to false.
 	EnableEviction bool `json:"enableEviction,omitempty"`
+
+	// +optional
+	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
+	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
+	// publisher calls Set, or SetBatch when the syncer implements it, and Get to read the peers' band
+	// demand after each publish. PublishTimeout bounds one band publish or one batch chunk. If
+	// SyncerPluginRef is unset, nothing is published.
+	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
 func (fcc *FlowControlConfig) String() string {
@@ -566,6 +732,10 @@ func (fcc *FlowControlConfig) String() string {
 		parts = append(parts, "EnableEviction: true")
 	}
 
+	if fcc.CrossReplica != nil {
+		parts = append(parts, fmt.Sprintf("CrossReplica: %v", fcc.CrossReplica))
+	}
+
 	return "{" + strings.Join(parts, ", ") + "}"
 }
 
@@ -588,6 +758,16 @@ type PriorityBandConfig struct {
 	// If omitted or "0", the system default (5000) is used. Per-band limits are always bounded; to
 	// effectively remove the bound, set an explicit large value.
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
+
+	// +optional
+	// MaxBytesPerFlow bounds the total queued request bytes for each flow in this priority band.
+	// Accepts standard Kubernetes resource quantities (e.g., "1Mi"). Omitted or "0" disables this limit.
+	MaxBytesPerFlow *resource.Quantity `json:"maxBytesPerFlow,omitempty"`
+
+	// +optional
+	// MaxRequestsPerFlow bounds the queued request count for each flow in this priority band.
+	// Accepts standard Kubernetes resource quantities (e.g., "100"). Omitted or "0" disables this limit.
+	MaxRequestsPerFlow *resource.Quantity `json:"maxRequestsPerFlow,omitempty"`
 
 	// +optional
 	// DefaultRequestTTL replaces the global DefaultRequestTTL for this priority band: the queue-wait bound
@@ -617,6 +797,14 @@ func (pbc PriorityBandConfig) String() string {
 
 	if pbc.MaxRequests != nil {
 		parts = append(parts, fmt.Sprintf("MaxRequests: %d", pbc.MaxRequests.Value()))
+	}
+
+	if pbc.MaxBytesPerFlow != nil {
+		parts = append(parts, fmt.Sprintf("MaxBytesPerFlow: %d", pbc.MaxBytesPerFlow.Value()))
+	}
+
+	if pbc.MaxRequestsPerFlow != nil {
+		parts = append(parts, fmt.Sprintf("MaxRequestsPerFlow: %d", pbc.MaxRequestsPerFlow.Value()))
 	}
 
 	if pbc.DefaultRequestTTL != nil {

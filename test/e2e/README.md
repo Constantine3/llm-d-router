@@ -6,7 +6,9 @@ This document provides instructions on how to run the end-to-end tests.
 
 The end-to-end tests validate router functionality against a Kubernetes cluster using Ginkgo.
 Each case renders the repository's `config/charts/llm-d-router-standalone` chart with its local
-`routerlib` dependency. The default standalone topology runs Envoy and EPP in the same Pod.
+`routerlib` dependency. The default standalone topology runs Envoy and EPP in the same Pod. A case can
+set `ProxyMode: standalone.ProxyModeService` to render Envoy as its own proxy Deployment in front of
+the EPP Service, and `FailOpen: ptr.To(true)` to render the fail-open fallback route to the model servers.
 The chart supplies the InferencePool, plugin configuration, Services, and RBAC. Model simulators,
 disaggregation sidecars, and the shared renderer use the development Kustomize manifests.
 
@@ -14,7 +16,22 @@ disaggregation sidecars, and the shared renderer use the development Kustomize m
 metrics, and KV event port. Each case supplies its plugin configuration, EPP image, replica count,
 and model target ports. The suite creates all rendered objects before waiting for readiness.
 With three EPP replicas, exactly one router Pod must be Ready and two must remain standbys.
-These tests exercise rendered chart workloads; they do not exercise Helm release upgrades or rollbacks.
+The Ginkgo suite applies rendered manifests directly.
+
+## Helm config reload test
+
+The Helm test installs the standalone chart with two active EPP replicas. It
+checks routing through each replica, compares pod UIDs across upgrades, and
+checks that a profile-only upgrade does not restart either EPP container.
+
+Run the script from the repository root with Helm, kubectl, and curl available.
+Use a disposable kind cluster with a tagged EPP image built from this checkout
+and loaded into the cluster. The script creates and deletes a test namespace.
+
+```sh
+K8S_CONTEXT=kind-helm-reload EPP_IMAGE=localhost/epp:reload \
+  test/scripts/test-helm-config-reload.sh
+```
 
 ## Prerequisites
 
@@ -32,7 +49,8 @@ These tests exercise rendered chart workloads; they do not exercise Helm release
 
 By default the end to end tests run in groups that run in parallel to each other on the same Kubernetes cluster.
 Each process uses an independent Namespace and a pair of NodePorts for HTTP and metrics. A test-only
-`router-access` Service selects the chart's router Pods. The chart's EPP Service also accepts simulator
+`router-access` Service selects the chart's router Pods. In service mode it selects the proxy Pods for
+HTTP, and a second `router-metrics-access` Service selects the EPP Pods for metrics. The chart's EPP Service also accepts simulator
 KV events on port 5557. Each case registers cleanup before creating chart and model resources and waits
 for their Pods to terminate before reusing resource names. `E2E_KEEP_CLUSTER_ON_FAILURE` preserves failed
 cases for inspection.
@@ -65,7 +83,8 @@ Follow these steps to run the end-to-end tests:
 
      **Note:** Existing-context runs use a supervised `kubectl port-forward` process for both HTTP and
      metrics. It selects a Ready, non-terminating router Pod and reconnects after Pod deletion, leader
-     failover, or process exit. Cleanup stops the forwarder and waits for it to exit.
+     failover, or process exit. In service mode it forwards HTTP from any Ready proxy Pod and metrics
+     from the EPP leader. Cleanup stops the forwarders and waits for them to exit.
 
    - **Set the test namespace**: The namespace(s) in which the tests run vary based on whether or not the tests
      are being run in parallel or not. 
@@ -116,4 +135,17 @@ inside the builder, run:
 ```sh
 helm dependency build --skip-refresh config/charts/llm-d-router-standalone
 go test ./test/e2e/utils/... -count=1
+```
+
+The `Messages API` specs verify Messages JSON/SSE responses through aggregated and P/D routing,
+with Chat Completions checks for regressions and separate API attribution.
+They verify model rewriting, native Messages events, token usage
+against EPP metrics, separate API surfaces, and parser/backend errors. Each API and response
+format has a separate case for each topology. Request trace attribution is covered by handler
+unit tests. The e2e specs use the pinned simulator; real-model tool/thinking behavior and SDK
+compatibility require separate product runs.
+With the suite's images and builder environment prepared, select them with:
+
+```sh
+ginkgo run --procs=1 --focus='Messages API' ./test/e2e
 ```

@@ -20,37 +20,16 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"sort"
-	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
-)
-
-const (
-	// defaultCacheTTL is the duration for which an endpoint candidate lookup result is considered valid.
-	// This trades off "Scale-from-Zero" responsiveness (latency to see new endpoints) against Datastore lock contention.
-	// 50ms aligns roughly with standard Prometheus scrape intervals or high-frequency control loops.
-	defaultCacheTTL = 50 * time.Millisecond
-
-	// cleanupInterval dictates how often we sweep the map for expired entries.
-	cleanupInterval = 1 * time.Minute
-
-	// defaultCacheKey is used when no subset filter is present (Return All Endpoints).
-	defaultCacheKey = "__default__"
-
-	// emptySubsetCacheKey is used when a subset filter is present but empty (Return No Endpoints).
-	emptySubsetCacheKey = "__explicit_empty__"
 )
 
 // --- DatastoreEndpointCandidates (The Delegate) ---
@@ -99,6 +78,9 @@ func NewDatastoreEndpointCandidates(ds Datastore, opts ...EndpointCandidatesOpti
 // It supports:
 // 1. Returning all endpoint candidates if no specific subset filter is present.
 // 2. Returning a filtered list of endpoint candidates if "x-gateway-destination-endpoint-subset" is present.
+//
+// Deprecated: endpoint subsetting is deprecated and will be removed; flow control
+// saturation does not honor it.
 func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadata map[string]any) []fwkdl.Endpoint {
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
 
@@ -124,6 +106,10 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 	if !found {
 		return d.datastore.PodList(datastore.AllPodsPredicate)
 	}
+
+	log.FromContext(ctx).V(logutil.DEFAULT).Info(
+		"DEPRECATION: endpoint subsetting (envoy.lb.subset_hint/x-gateway-destination-endpoint-subset) " +
+			"is deprecated and will be removed; flow control saturation does not honor it")
 
 	// If the filter key exists but the list is empty, it implies a filter that matched nothing upstream (or malformed
 	// data), so we return nothing.
@@ -179,151 +165,7 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 	return podFilteredList
 }
 
-// --- CachedEndpointCandidates (The Decorator) ---
-
-// cacheEntry represents a snapshot of endpoint candidate metrics at a specific point in time.
-type cacheEntry struct {
-	pods   []fwkdl.Endpoint
-	expiry time.Time
-}
-
-// CachedEndpointCandidates is a decorator for contracts.EndpointCandidates that caches results to reduce lock contention on the
-// underlying Datastore.
-//
-// It is designed for high-throughput paths (like the Flow Control dispatch loop)cwhere fetching fresh data every
-// millisecond is unnecessary and expensive.
-type CachedEndpointCandidates struct {
-	// delegate is the underlying source of truth (usually the DatastoreEndpointCandidates).
-	delegate contracts.EndpointCandidates
-
-	// ttl defines how long a cache entry remains valid.
-	ttl time.Duration
-
-	rt hosting.Runtime
-
-	// mu protects the cache map.
-	mu    sync.RWMutex
-	cache map[string]cacheEntry
-}
-
-var _ contracts.EndpointCandidates = &CachedEndpointCandidates{}
-
-// NewCachedEndpointCandidates creates a new CachedEndpointCandidates and starts a background cleanup routine.
-// The provided context is used to control the lifecycle of the cleanup goroutine.
-func NewCachedEndpointCandidates(ctx context.Context, delegate contracts.EndpointCandidates, ttl time.Duration) *CachedEndpointCandidates {
-	if ttl <= 0 {
-		ttl = defaultCacheTTL
-	}
-
-	c := &CachedEndpointCandidates{
-		delegate: delegate,
-		ttl:      ttl,
-		cache:    make(map[string]cacheEntry),
-		rt:       hosting.From(ctx),
-	}
-
-	// Start background cleanup to prevent memory leaks from unused keys.
-	c.rt.Every(ctx, "endpoint-candidates-cleanup", cleanupInterval, func(context.Context) { c.cleanup() })
-
-	return c
-}
-
-// Locate returns the list of endpoint candidates for the given request metadata, using a cached result if available and
-// fresh.
-func (c *CachedEndpointCandidates) Locate(ctx context.Context, requestMetadata map[string]any) []fwkdl.Endpoint {
-	key := c.generateCacheKey(requestMetadata)
-
-	// Fast Path: Read Lock
-	c.mu.RLock()
-	entry, found := c.cache[key]
-	c.mu.RUnlock()
-
-	if found && c.rt.Now().Before(entry.expiry) {
-		return entry.pods
-	}
-
-	// Slow Path: Write Lock with Double-Check
-	// We missed the cache. Acquire write lock to update it.
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Double-check: Someone else might have updated the cache while we were waiting for the lock.
-	entry, found = c.cache[key]
-	if found && c.rt.Now().Before(entry.expiry) {
-		return entry.pods
-	}
-
-	// Fetch from Delegate.
-	// Note: We hold the lock during the fetch. This serializes requests for the same key, preventing a "thundering herd"
-	// on the underlying Datastore.
-	// Since Datastore lookups are fast in-memory scans, this lock duration is acceptable.
-	freshPods := c.delegate.Locate(ctx, requestMetadata)
-
-	// Update cache.
-	c.cache[key] = cacheEntry{
-		pods:   freshPods,
-		expiry: c.rt.Now().Add(c.ttl),
-	}
-
-	return freshPods
-}
-
-// generateCacheKey creates a deterministic string key representing the endpoint selection criteria.
-// It handles the "x-gateway-destination-endpoint-subset" structure specifically.
-func (c *CachedEndpointCandidates) generateCacheKey(reqMetadata map[string]any) string {
-	// No Metadata -> All Endpoints
-	if reqMetadata == nil {
-		return defaultCacheKey
-	}
-
-	subsetMap, found := reqMetadata[metadata.SubsetFilterNamespace].(map[string]any)
-	if !found {
-		return defaultCacheKey
-	}
-
-	// The subset filter key contains a list of endpoint strings (e.g., "10.0.0.1:8080").
-	// We must treat this list as a set (order independent).
-	endpointSubsetList, found := subsetMap[metadata.SubsetFilterKey].([]any)
-
-	// Namespace exists, but "subset" key is missing -> All Endpoints
-	if !found {
-		return defaultCacheKey
-	}
-
-	// "subset" key exists, but is empty list -> No Endpoints
-	if len(endpointSubsetList) == 0 {
-		return emptySubsetCacheKey
-	}
-
-	// A single endpoint does not need copying or sorting.
-	if len(endpointSubsetList) == 1 {
-		if s, ok := endpointSubsetList[0].(string); ok {
-			return strconv.Quote(s)
-		}
-	}
-
-	// Non-string entries are dropped, matching the delegate, which ignores them when filtering.
-	// Copy and sort to ensure determinism ( [A, B] must equal [B, A] ).
-	endpoints := make([]string, 0, len(endpointSubsetList))
-	for _, ep := range endpointSubsetList {
-		if s, ok := ep.(string); ok {
-			endpoints = append(endpoints, strconv.Quote(s))
-		}
-	}
-
-	sort.Strings(endpoints)
-	return strings.Join(endpoints, "|")
-}
-
-// cleanup iterates over the map and removes expired entries.
-func (c *CachedEndpointCandidates) cleanup() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := c.rt.Now()
-	for key, entry := range c.cache {
-		if now.After(entry.expiry) {
-			delete(c.cache, key)
-		}
-	}
-}
+// TODO(v1.1.0-hosting): v1.1.0 deleted CachedEndpointCandidates, whose TTL and cleanup ran on the
+// runtime clock and rt.Every (v1.0.0-blis.7
+// pkg/epp/requestcontrol/candidates.go:32,202,222,226,241,252,265,323). Nothing to re-apply here;
+// check that no v1.1.0 replacement caches on the wall clock.

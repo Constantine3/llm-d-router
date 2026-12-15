@@ -29,12 +29,13 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
 // makeEndpoint creates a test endpoint with the given prefix cache match ratio
 // (prefixMatch out of 100 total blocks), predicted TTFT, and in-flight tokens.
-func makeEndpoint(name string, prefixMatch int, ttft float64, tokens int64) fwksched.Endpoint {
+func makeEndpoint(name string, prefixMatch int, ttft float64, tokens int64, uncached int64) fwksched.Endpoint {
 	meta := &fwkdl.EndpointMetadata{
 		ID: types.NamespacedName{Name: name, Namespace: "default"},
 	}
@@ -48,6 +49,9 @@ func makeEndpoint(name string, prefixMatch int, ttft float64, tokens int64) fwks
 	if tokens >= 0 {
 		ep.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: tokens})
 	}
+	if uncached >= 0 {
+		ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: uncached})
+	}
 	return ep
 }
 
@@ -58,14 +62,17 @@ func newTestPlugin(config Config) *Plugin {
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName("test"),
+		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
+		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 	}
 }
 
 func TestFilter_AffinityThresholdDisabled(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 0, 10, 0),
-		makeEndpoint("b", 90, 20, 0),
+		makeEndpoint("a", 0, 10, 0, -1),
+		makeEndpoint("b", 90, 20, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "affinityThreshold=0 should return all")
@@ -73,7 +80,7 @@ func TestFilter_AffinityThresholdDisabled(t *testing.T) {
 
 func TestFilter_SingleEndpoint(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80})
-	endpoints := []fwksched.Endpoint{makeEndpoint("a", 90, 10, 0)}
+	endpoints := []fwksched.Endpoint{makeEndpoint("a", 90, 10, 0, -1)}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 1, len(result), "single endpoint should always pass")
 }
@@ -81,9 +88,9 @@ func TestFilter_SingleEndpoint(t *testing.T) {
 func TestFilter_NoStickyEndpoints(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 10, 10, 0),
-		makeEndpoint("b", 20, 20, 0),
-		makeEndpoint("c", 50, 30, 0),
+		makeEndpoint("a", 10, 10, 0, -1),
+		makeEndpoint("b", 20, 20, 0, -1),
+		makeEndpoint("c", 50, 30, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 3, len(result), "no sticky endpoints should return all")
@@ -92,9 +99,9 @@ func TestFilter_NoStickyEndpoints(t *testing.T) {
 func TestFilter_NarrowToSticky(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0, MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourceLatencyPredictor})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 100, 0),
-		makeEndpoint("b", 85, 120, 0),
-		makeEndpoint("c", 10, 50, 0),
+		makeEndpoint("a", 90, 100, 0, -1),
+		makeEndpoint("b", 85, 120, 0, -1),
+		makeEndpoint("c", 10, 50, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "should narrow to sticky endpoints")
@@ -103,8 +110,8 @@ func TestFilter_NarrowToSticky(t *testing.T) {
 func TestFilter_TTFTPenaltyBreaksStickiness(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 500, 0),
-		makeEndpoint("b", 10, 50, 0),
+		makeEndpoint("a", 90, 500, 0, -1),
+		makeEndpoint("b", 10, 50, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "TTFT penalty should break stickiness")
@@ -115,8 +122,8 @@ func TestFilter_TTFTPenaltyBreaksStickiness(t *testing.T) {
 func TestFilter_ThroughputTTFTBreaksStickiness(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 10, 500),
-		makeEndpoint("b", 10, 10, 50),
+		makeEndpoint("a", 90, 10, 500, -1),
+		makeEndpoint("b", 10, 10, 50, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "throughput-derived TTFT penalty should break stickiness")
@@ -125,19 +132,119 @@ func TestFilter_ThroughputTTFTBreaksStickiness(t *testing.T) {
 func TestFilter_ThroughputTTFTWithinThreshold(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0, MaxTTFTPenaltyMs: 1000, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 10, 500),
-		makeEndpoint("b", 10, 10, 50),
+		makeEndpoint("a", 90, 10, 500, -1),
+		makeEndpoint("b", 10, 10, 50, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 1, len(result), "throughput-derived TTFT within threshold should NOT break stickiness")
 	assert.Equal(t, "a", result[0].GetMetadata().ID.Name)
 }
 
+// makeQueuedEndpoint creates a test endpoint with the EPP's in-flight load and
+// the model server's waiting queue and KV cache usage.
+func makeQueuedEndpoint(name string, prefixMatch int, load attrconcurrency.InFlightLoad, waiting int, kvCacheUsage float64) fwksched.Endpoint {
+	meta := &fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: name, Namespace: "default"},
+	}
+	metrics := &fwkdl.Metrics{WaitingQueueSize: waiting, KVCacheUsagePercent: kvCacheUsage}
+	ep := fwksched.NewEndpoint(meta, metrics, fwkdl.NewAttributes())
+	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(prefixMatch, 100, 16))
+	ep.Put(attrconcurrency.InFlightLoadDataKey, &load)
+	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 0})
+	return ep
+}
+
+// With PeakPrefillThroughput=1000 tokens/sec, 1000 in-flight tokens map to 1000ms;
+// each queued request adds 1 / completionsPerSecond seconds.
+func TestEndpointTTFT_QueueWait(t *testing.T) {
+	full := Config{TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 64}
+	backlog := full
+	backlog.TTFTEstimate = TTFTEstimateBackLog
+	noLimit := full
+	noLimit.MaxNumSeqs = 0
+	kv := noLimit
+	kv.QueueWaitKVCacheThreshold = 0.95
+	fullKV := full
+	fullKV.QueueWaitKVCacheThreshold = 0.95
+	for _, tc := range []struct {
+		name         string
+		config       Config
+		load         attrconcurrency.InFlightLoad
+		waiting      int
+		deferred     int
+		kvCacheUsage float64
+		want         float64
+	}{
+		{name: "no queue", config: full,
+			load: attrconcurrency.InFlightLoad{Requests: 64, PendingRequests: 2, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+		{name: "requests beyond the running limit", config: full,
+			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 10 / 2.0 * 1000},
+		{name: "queued share of pending tokens left out", config: full,
+			load: attrconcurrency.InFlightLoad{Requests: 68, PendingRequests: 8, Tokens: 1000, CompletionsPerSecond: 2}, want: 500 + 4/2.0*1000},
+		{name: "queued requests without completions", config: full,
+			load: attrconcurrency.InFlightLoad{Requests: 66, PendingRequests: 4, Tokens: 1000}, want: 500 + 2*30*1000},
+		{name: "scraped waiting ignored below the KV threshold", config: full, waiting: 20,
+			load: attrconcurrency.InFlightLoad{Requests: 10, PendingRequests: 2, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+		{name: "backlog ignores queue", config: backlog,
+			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+		{name: "no running limit configured", config: noLimit,
+			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+		{name: "KV cache full", config: kv, waiting: 8, kvCacheUsage: 0.97,
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 200 + 8/2.0*1000},
+		{name: "KV transfer waits left out of the KV queue", config: kv, waiting: 8, deferred: 6, kvCacheUsage: 0.97,
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 800 + 2/2.0*1000},
+		{name: "KV cache below threshold", config: kv, waiting: 8, kvCacheUsage: 0.90,
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+		{name: "KV threshold not configured", config: noLimit, waiting: 8, kvCacheUsage: 0.97,
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+		{name: "larger of slot queue and KV waiting", config: fullKV, waiting: 3, kvCacheUsage: 0.97,
+			load: attrconcurrency.InFlightLoad{Requests: 69, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 500 + 5/2.0*1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPlugin(tc.config)
+			ep := makeQueuedEndpoint("a", 90, tc.load, tc.waiting, tc.kvCacheUsage)
+			if tc.deferred > 0 {
+				ep.Put(attrmetrics.DeferredQueueSizeDataKey, attrmetrics.ScalarMetricValue(tc.deferred))
+			}
+			ttft, ok := p.endpointTTFT(ep)
+			assert.True(t, ok)
+			assert.InDelta(t, tc.want, ttft, 1e-6)
+		})
+	}
+}
+
+// A sticky endpoint with little prefill work but a long slot queue breaks
+// stickiness through the queue wait alone.
+func TestFilter_QueueWaitBreaksStickiness(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 2000, TTFTSource: TTFTSourcePrefillThroughput,
+		PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 64})
+	endpoints := []fwksched.Endpoint{
+		makeQueuedEndpoint("a", 90, attrconcurrency.InFlightLoad{Requests: 85, PendingRequests: 21, Tokens: 100, CompletionsPerSecond: 1.6}, 21, 0),
+		makeQueuedEndpoint("b", 10, attrconcurrency.InFlightLoad{}, 0, 0),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, 2, len(result), "queue wait should break stickiness")
+}
+
+// Equal queues on every endpoint give equal queue waits, so the sticky endpoint
+// stays sticky.
+func TestFilter_EqualQueuesKeepStickiness(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 2000, TTFTSource: TTFTSourcePrefillThroughput,
+		PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 8})
+	load := attrconcurrency.InFlightLoad{Requests: 28, PendingRequests: 22, Tokens: 1000, CompletionsPerSecond: 0.5}
+	endpoints := []fwksched.Endpoint{
+		makeQueuedEndpoint("a", 90, load, 20, 0),
+		makeQueuedEndpoint("b", 10, load, 20, 0),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, 1, len(result))
+}
+
 func TestFilter_TTFTPenaltyDisabled(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0, MaxTTFTPenaltyMs: 0, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 10, 5000), // Huge load
-		makeEndpoint("b", 10, 10, 50),
+		makeEndpoint("a", 90, 10, 5000, -1), // Huge load
+		makeEndpoint("b", 10, 10, 50, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 1, len(result), "maxTTFTPenaltyMs=0 should NOT break stickiness")
@@ -147,8 +254,8 @@ func TestFilter_TTFTPenaltyDisabled(t *testing.T) {
 func TestFilter_ExplorationProbability(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 1.0})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 100, 0),
-		makeEndpoint("b", 10, 50, 0),
+		makeEndpoint("a", 90, 100, 0, -1),
+		makeEndpoint("b", 10, 50, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "epsilon=1.0 should always skip gate")
@@ -157,8 +264,8 @@ func TestFilter_ExplorationProbability(t *testing.T) {
 func TestFilter_StickyMissingSignalPredictor(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, -1, 0),
-		makeEndpoint("b", 10, 50, 0),
+		makeEndpoint("a", 90, -1, 0, -1),
+		makeEndpoint("b", 10, 50, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, endpoints, result, "missing sticky signal should return all endpoints")
@@ -167,8 +274,8 @@ func TestFilter_StickyMissingSignalPredictor(t *testing.T) {
 func TestFilter_NonStickyMissingSignalPredictor(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, 5000, 0),
-		makeEndpoint("b", 10, -1, 0),
+		makeEndpoint("a", 90, 5000, 0, -1),
+		makeEndpoint("b", 10, -1, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, endpoints, result, "missing non-sticky signal should return all endpoints")
@@ -177,8 +284,8 @@ func TestFilter_NonStickyMissingSignalPredictor(t *testing.T) {
 func TestFilter_NonStickyMissingSignalThroughput(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, -1, 500),
-		makeEndpoint("b", 10, -1, -1),
+		makeEndpoint("a", 90, -1, 500, -1),
+		makeEndpoint("b", 10, -1, -1, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, endpoints, result, "missing non-sticky signal should return all endpoints")
@@ -187,8 +294,8 @@ func TestFilter_NonStickyMissingSignalThroughput(t *testing.T) {
 func TestFilter_StickyMissingSignalThroughput(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, -1, -1),
-		makeEndpoint("b", 10, -1, 50),
+		makeEndpoint("a", 90, -1, -1, -1),
+		makeEndpoint("b", 10, -1, 50, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, endpoints, result, "missing sticky signal should return all endpoints")
@@ -197,11 +304,56 @@ func TestFilter_StickyMissingSignalThroughput(t *testing.T) {
 func TestFilter_MissingSignalBothPredictor(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor})
 	endpoints := []fwksched.Endpoint{
-		makeEndpoint("a", 90, -1, 0),
-		makeEndpoint("b", 10, -1, 0),
+		makeEndpoint("a", 90, -1, 0, -1),
+		makeEndpoint("b", 10, -1, 0, -1),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, endpoints, result, "missing signals should return all endpoints")
+}
+
+func TestFilter_BusyWarmEndpointPreservesStickiness(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 5000, PeakPrefillThroughput: 1000, TTFTSource: TTFTSourcePrefillThroughput, TTFTEstimate: TTFTEstimateFull})
+	endpoints := []fwksched.Endpoint{
+		makeEndpoint("a", 90, -1, 10000, 100),
+		makeEndpoint("b", 90, -1, 7000, 2000),
+		makeEndpoint("c", 10, -1, 1000, 8000),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, 2, len(result), "uncached tokens should keep sticky set within penalty threshold")
+}
+
+func TestFilter_FlagOffIgnoresUncachedTokens(t *testing.T) {
+	// Same endpoints as BusyWarmEndpointPreservesStickiness but with
+	// TTFTEstimate: TTFTEstimateBackLog.
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 5000, PeakPrefillThroughput: 1000, TTFTSource: TTFTSourcePrefillThroughput, TTFTEstimate: TTFTEstimateBackLog})
+	endpoints := []fwksched.Endpoint{
+		makeEndpoint("a", 90, -1, 10000, 100),
+		makeEndpoint("b", 90, -1, 7000, 2000),
+		makeEndpoint("c", 10, -1, 1000, 8000),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, 3, len(result), "without the flag, uncached tokens are ignored and stickiness breaks")
+}
+
+func TestFilter_StickyLoadExceedsPenaltyThreshold(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 5000, PeakPrefillThroughput: 1000, TTFTSource: TTFTSourcePrefillThroughput, TTFTEstimate: TTFTEstimateFull})
+	endpoints := []fwksched.Endpoint{
+		makeEndpoint("a", 90, -1, 10000, 100),
+		makeEndpoint("b", 90, -1, 7000, 2000),
+		makeEndpoint("c", 10, -1, 100, 3000),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, 3, len(result), "sticky load exceeds penalty threshold")
+}
+
+func TestFilter_MissingUncachedTokensReturnAll(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 5000, PeakPrefillThroughput: 1000, TTFTSource: TTFTSourcePrefillThroughput, TTFTEstimate: TTFTEstimateFull})
+	endpoints := []fwksched.Endpoint{
+		makeEndpoint("a", 90, -1, 500, -1),
+		makeEndpoint("b", 10, -1, 100, 200),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, endpoints, result, "missing uncached tokens signal should return all endpoints")
 }
 
 func TestConsumes_ConditionalAttributes(t *testing.T) {
@@ -228,6 +380,16 @@ func TestConsumes_ConditionalAttributes(t *testing.T) {
 	assert.True(t, ok)
 	_, ok = consumed.Required[p.latencyPredictionInfoDataKey]
 	assert.False(t, ok)
+	_, ok = consumed.Required[p.uncachedRequestDataKey]
+	assert.False(t, ok)
+
+	// Gate using peak prefill throughput with uncached tokens.
+	p = newTestPlugin(Config{MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull})
+	consumed = p.Consumes()
+	_, ok = consumed.Required[p.inFlightLoadDataKey]
+	assert.True(t, ok)
+	_, ok = consumed.Required[p.uncachedRequestDataKey]
+	assert.True(t, ok)
 }
 
 func TestFactory_ValidConfig(t *testing.T) {
@@ -245,6 +407,7 @@ func TestFactory_PartialConfigPreservesDefaults(t *testing.T) {
 	assert.Equal(t, 0.95, p.config.AffinityThreshold)
 	assert.Equal(t, DefaultConfig.ExplorationProbability, p.config.ExplorationProbability)
 	assert.Equal(t, DefaultConfig.MaxTTFTPenaltyMs, p.config.MaxTTFTPenaltyMs)
+	assert.Equal(t, DefaultConfig.TTFTEstimate, p.config.TTFTEstimate)
 
 	// Setting only explorationProbability should preserve defaults for other params.
 	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"explorationProbability": 0.05}`)), nil)
@@ -253,6 +416,7 @@ func TestFactory_PartialConfigPreservesDefaults(t *testing.T) {
 	assert.Equal(t, DefaultConfig.AffinityThreshold, p.config.AffinityThreshold)
 	assert.Equal(t, 0.05, p.config.ExplorationProbability)
 	assert.Equal(t, DefaultConfig.MaxTTFTPenaltyMs, p.config.MaxTTFTPenaltyMs)
+	assert.Equal(t, DefaultConfig.TTFTEstimate, p.config.TTFTEstimate)
 
 	// Setting only maxTTFTPenaltyMs should preserve defaults for other params.
 	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"maxTTFTPenaltyMs": 10000}`)), nil)
@@ -263,6 +427,7 @@ func TestFactory_PartialConfigPreservesDefaults(t *testing.T) {
 	assert.Equal(t, float64(10000), p.config.MaxTTFTPenaltyMs)
 	assert.Equal(t, DefaultConfig.TTFTSource, p.config.TTFTSource)
 	assert.Equal(t, DefaultConfig.PeakPrefillThroughput, p.config.PeakPrefillThroughput)
+	assert.Equal(t, DefaultConfig.TTFTEstimate, p.config.TTFTEstimate)
 }
 
 func TestFactory_InvalidAffinityThreshold(t *testing.T) {
@@ -322,6 +487,38 @@ func TestFactory_InvalidTTFTSource(t *testing.T) {
 	_, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "bogus"}`)), nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ttftSource must be")
+}
+
+// An unrecognized ttftEstimate value is rejected rather than silently treated as
+// the default.
+func TestFactory_InvalidTTFTEstimate(t *testing.T) {
+	_, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftEstimate": "bogus"}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ttftEstimate must be")
+}
+
+func TestFactory_NegativeMaxNumSeqs(t *testing.T) {
+	_, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"maxNumSeqs": -1}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "maxNumSeqs must be")
+}
+
+func TestFactory_InvalidQueueWaitKVCacheThreshold(t *testing.T) {
+	for _, raw := range []string{`{"queueWaitKVCacheThreshold": -0.1}`, `{"queueWaitKVCacheThreshold": 1.1}`} {
+		_, err := Factory("test", fwkplugin.StrictDecoder([]byte(raw)), nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "queueWaitKVCacheThreshold must be")
+	}
+}
+
+func TestFactory_DefaultQueueWaitKVCacheThreshold(t *testing.T) {
+	plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{}`)), nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 0.95, plugin.(*Plugin).config.QueueWaitKVCacheThreshold)
+
+	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"queueWaitKVCacheThreshold": 0}`)), nil)
+	assert.NoError(t, err)
+	assert.Zero(t, plugin.(*Plugin).config.QueueWaitKVCacheThreshold, "an explicit 0 turns the KV queue wait off")
 }
 
 // An empty ttftSource is rejected rather than silently defaulted: the default is

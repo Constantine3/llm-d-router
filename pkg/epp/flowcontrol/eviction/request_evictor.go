@@ -21,14 +21,14 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -118,10 +118,12 @@ func (p *RequestEvictor) PreRequest(
 
 	evictCh := make(chan struct{})
 
+	// TODO(v1.1.0-hosting): DispatchTime from hosting.Now(ctx) (v1.0.0-blis.7
+	// pkg/epp/flowcontrol/eviction/request_evictor.go:124).
 	item := &flowcontrol.EvictionItem{
 		RequestID:      requestID,
 		Priority:       request.Objectives.Priority,
-		DispatchTime:   hosting.Now(ctx),
+		DispatchTime:   time.Now(),
 		TargetURL:      "http://" + net.JoinHostPort(metadata.GetIPAddress(), metadata.GetPort()),
 		Request:        request,
 		TargetEndpoint: metadata,
@@ -131,15 +133,13 @@ func (p *RequestEvictor) PreRequest(
 	p.queue.Track(item)
 	p.evictionRegistry.Register(requestID, evictCh)
 
-	// Bind untrack to the request context's lifetime as a safety net.
-	// If the client disconnects and ResponseBody(EndOfStream) never fires,
-	// ctx.Done() ensures the request is still cleaned up. Untrack is idempotent.
-	rt := hosting.From(ctx)
-	rt.Go(func() {
-		rt.Park(func() bool { return ctx.Err() != nil })
-		<-ctx.Done()
-		p.cleanupRequest(requestID)
-	})
+	// Bind untrack to the request context's lifetime as a safety net. If the client disconnects and
+	// ResponseBody(EndOfStream) never fires, the callback still cleans up the request. It also runs
+	// after a normal completion, which is safe because cleanupRequest is idempotent.
+	// TODO(v1.1.0-hosting): v1.0.0-blis.7 ran this cleanup on rt.Go with rt.Park
+	// (pkg/epp/flowcontrol/eviction/request_evictor.go:137-142); v1.1.0 uses context.AfterFunc, whose
+	// callback runs on its own goroutine: route it through the runtime.
+	context.AfterFunc(ctx, func() { p.cleanupRequest(requestID) })
 
 	log.FromContext(ctx).V(logutil.DEBUG).Info("Tracked in-flight request",
 		"requestID", requestID,
@@ -154,7 +154,7 @@ func (p *RequestEvictor) PreRequest(
 func (p *RequestEvictor) ResponseBody(
 	ctx context.Context,
 	request *scheduling.InferenceRequest,
-	response *requestcontrol.Response,
+	response *fwkrh.Response,
 	targetEndpoint *datalayer.EndpointMetadata,
 ) {
 	if !response.EndOfStream {
@@ -188,19 +188,8 @@ func (p *RequestEvictor) EvictN(ctx context.Context, n int, priorityBound int) (
 	evicted := make([]string, 0, n)
 
 	for range n {
-		items := p.queue.PopN(1)
-		if len(items) == 0 {
-			break
-		}
-		item := items[0]
-
-		if item.Priority >= priorityBound {
-			// The heap orders victims lowest-priority first, so no remaining victim can be below the
-			// bound either. Re-tracking races a concurrent completion: if cleanupRequest ran between
-			// the pop and this Track, the entry is re-inserted dead and survives until a future
-			// decision evicts it, which then stalls the pacing gate for one ConfirmationTimeout. The
-			// window is sub-microsecond and the cost is bounded, so it is tolerated.
-			p.queue.Track(item)
+		item := p.queue.PopIfBelow(priorityBound)
+		if item == nil {
 			break
 		}
 
@@ -210,7 +199,10 @@ func (p *RequestEvictor) EvictN(ctx context.Context, n int, priorityBound int) (
 		if err := p.evictor.Evict(ctx, item); err != nil {
 			logger.Error(err, "Failed to evict request, re-tracking", "requestID", item.RequestID, "targetURL", item.TargetURL)
 			p.unmarkPendingEviction(item.RequestID)
-			// Same tolerated re-track-vs-completion window as the bound branch above.
+			// Re-tracking races a concurrent completion: if cleanupRequest ran between PopIfBelow and
+			// this Track, the entry is re-inserted dead and survives until a future decision evicts it,
+			// which then stalls the pacing gate for one ConfirmationTimeout. The window opens only when
+			// Evict fails and lasts for the Evict call, so it is tolerated.
 			p.queue.Track(item)
 			continue
 		}

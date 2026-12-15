@@ -19,17 +19,22 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -64,8 +69,8 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
 
 	step, err := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -74,10 +79,10 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID: "req-1",
 		Model:     "llama-3",
-		TokenIDs:  []int{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
-			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: "dGVuc29yLWE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
-			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: "dGVuc29yLWI=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
 		},
 		ECTransferParams: []map[string]any{
 			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
@@ -127,8 +132,8 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 		t.Fatalf("expected kwargs_data map in prefill, got %T", features["kwargs_data"])
 	}
 	imageKwargs, _ := kwargsData[string(reqcommon.ModalityImage)].([]any)
-	if len(imageKwargs) != 2 || imageKwargs[0] != "dGVuc29yLWE=" || imageKwargs[1] != "dGVuc29yLWI=" {
-		t.Fatalf("expected kwargs_data.image=[dGVuc29yLWE=,dGVuc29yLWI=], got %v", imageKwargs)
+	if len(imageKwargs) != 2 || imageKwargs[0] != testKwargsA || imageKwargs[1] != testKwargsB {
+		t.Fatalf("expected kwargs_data.image=[%s,%s], got %v", testKwargsA, testKwargsB, imageKwargs)
 	}
 
 	// Verify sampling_params carries only the capped generation fields, not the
@@ -179,6 +184,208 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	}
 }
 
+func TestPrefillStep_GenerateUsesMMMetadataWhenECPresent(t *testing.T) {
+	var prefillBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"kv_transfer_params": map[string]any{"block_id": "block-xyz"},
+		})
+	}))
+	defer server.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
+	step, err := NewPrefillStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-meta",
+		Model:     "llama-3",
+		TokenIDs:  []uint32{1, 32000, 32000, 2345},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, MMMetadata: testMetadataA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
+		},
+		ECTransferParams: []map[string]any{
+			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
+		},
+		KVTransferParams: make(map[string]any),
+	}
+
+	if err := step.Execute(context.Background(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	features, ok := prefillBody["features"].(map[string]any)
+	if !ok {
+		t.Fatal("expected features in prefill request")
+	}
+
+	// The covered entry ships mm_metadata[i] with a null kwargs_data[i] slot.
+	// Both fields stay present so vLLM's per-item merge can reassemble the
+	// entry from whichever side is non-null.
+	kw, ok := features["kwargs_data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected kwargs_data present (with null entry), got %T", features["kwargs_data"])
+	}
+	kwItems, _ := kw[string(reqcommon.ModalityImage)].([]any)
+	if len(kwItems) != 1 || kwItems[0] != nil {
+		t.Fatalf("expected kwargs_data.image=[null], got %#v", kwItems)
+	}
+
+	md, ok := features["mm_metadata"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected mm_metadata map, got %T", features["mm_metadata"])
+	}
+	items, _ := md[string(reqcommon.ModalityImage)].([]any)
+	if len(items) != 1 || items[0] != testMetadataA {
+		t.Fatalf("unexpected mm_metadata: %#v", items)
+	}
+}
+
+// TestPrefillStep_GenerateFallsBackToKwargsWhenNoEC pins the per-entry "no
+// EC" decision: an entry whose encoder returned no descriptor falls back to
+// kwargs_data regardless of whether the render supplied metadata, and
+// mm_metadata[i] is null.
+func TestPrefillStep_GenerateFallsBackToKwargsWhenNoEC(t *testing.T) {
+	var prefillBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"kv_transfer_params": map[string]any{"block_id": "block-xyz"},
+		})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-no-ec",
+		Model:     "llama-3",
+		TokenIDs:  []uint32{1, 32000, 32000, 2345},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, MMMetadata: testMetadataA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
+		},
+		KVTransferParams: make(map[string]any),
+	}
+
+	if err := step.Execute(context.Background(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	features, ok := prefillBody["features"].(map[string]any)
+	if !ok {
+		t.Fatal("expected features in prefill request")
+	}
+
+	kw, ok := features["kwargs_data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected kwargs_data present, got %T", features["kwargs_data"])
+	}
+	kwItems, _ := kw[string(reqcommon.ModalityImage)].([]any)
+	if len(kwItems) != 1 || kwItems[0] != testKwargsA {
+		t.Fatalf("expected kwargs_data.image=[%q], got %#v", testKwargsA, kwItems)
+	}
+
+	md, ok := features["mm_metadata"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected mm_metadata present (with null entry), got %T", features["mm_metadata"])
+	}
+	mdItems, _ := md[string(reqcommon.ModalityImage)].([]any)
+	if len(mdItems) != 1 || mdItems[0] != nil {
+		t.Fatalf("expected mm_metadata.image=[null], got %#v", mdItems)
+	}
+}
+
+// TestPrefillStep_GeneratePartialECCoverage_SplitsPerEntry covers the partial
+// EC coverage case: one encode sub-request returned a descriptor for hash-a
+// but not for hash-b (nixlEC.MergeEncodeResponse logs a warning and continues
+// rather than failing on a missing descriptor). Per entry, hash-a ships
+// mm_metadata with a null kwargs_data slot, and hash-b ships kwargs_data with
+// a null mm_metadata slot. Both fields are present so vLLM's per-item zip
+// merge (merge_mm_kwargs_items) reconstructs each entry from the side that
+// carries data.
+func TestPrefillStep_GeneratePartialECCoverage_SplitsPerEntry(t *testing.T) {
+	var prefillBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"kv_transfer_params": map[string]any{"block_id": "block-xyz"},
+		})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-partial",
+		Model:     "llama-3",
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 2345},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, MMMetadata: testMetadataA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, MMMetadata: testMetadataB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
+		},
+		// A is covered, B is not: encode returned a descriptor for A only.
+		ECTransferParams: []map[string]any{
+			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800}},
+		},
+		KVTransferParams: make(map[string]any),
+	}
+
+	if err := step.Execute(context.Background(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	features, ok := prefillBody["features"].(map[string]any)
+	if !ok {
+		t.Fatal("expected features in prefill request")
+	}
+
+	kw, _ := features["kwargs_data"].(map[string]any)[string(reqcommon.ModalityImage)].([]any)
+	if len(kw) != 2 {
+		t.Fatalf("expected 2 kwargs_data entries, got %d", len(kw))
+	}
+	if kw[0] != nil {
+		t.Errorf("kwargs_data[0] = %#v, want null (covered by EC+metadata)", kw[0])
+	}
+	if kw[1] != testKwargsB {
+		t.Errorf("kwargs_data[1] = %#v, want %q (no EC coverage)", kw[1], testKwargsB)
+	}
+
+	md, _ := features["mm_metadata"].(map[string]any)[string(reqcommon.ModalityImage)].([]any)
+	if len(md) != 2 {
+		t.Fatalf("expected 2 mm_metadata entries, got %d", len(md))
+	}
+	if md[0] != testMetadataA {
+		t.Errorf("mm_metadata[0] = %#v, want %q", md[0], testMetadataA)
+	}
+	if md[1] != nil {
+		t.Errorf("mm_metadata[1] = %#v, want null (no EC coverage)", md[1])
+	}
+}
+
 func TestPrefillStep_CompletionsFormat(t *testing.T) {
 	var prefillBody map[string]any
 
@@ -207,7 +414,7 @@ func TestPrefillStep_CompletionsFormat(t *testing.T) {
 		RequestID:         "req-compl",
 		OriginalPath:      reqcommon.PathCompletions,
 		Model:             "test-model",
-		TokenIDs:          []int{1, 2345, 6789},
+		TokenIDs:          []uint32{1, 2345, 6789},
 		MultimodalEntries: nil,
 		KVTransferParams:  make(map[string]any),
 	}
@@ -285,6 +492,36 @@ func TestPrefillStep_CompletionsFormat_NoRenderedTokens(t *testing.T) {
 	}
 }
 
+// A declared Content-Length longer than the 503 body cuts the TRACE pre-read
+// short; the step must still report the 503.
+func TestPrefillStep_UpstreamStatusSurvivesInterruptedTraceRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"overloaded`)
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-trace",
+		OriginalPath:     reqcommon.PathCompletions,
+		Model:            "test-model",
+		Body:             map[string]any{"prompt": "Hello"},
+		KVTransferParams: make(map[string]any),
+	}
+
+	logger := funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logutil.TRACE})
+	err = step.Execute(log.IntoContext(context.Background(), logger), reqCtx)
+	var upstream *pipeline.UpstreamError
+	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected UpstreamError 503, got %v", err)
+	}
+}
+
 func TestPrefillStep_ChatCompletionsFormat(t *testing.T) {
 	var prefillBody map[string]any
 
@@ -315,7 +552,7 @@ func TestPrefillStep_ChatCompletionsFormat(t *testing.T) {
 		RequestID:    "req-chat",
 		OriginalPath: reqcommon.PathChatCompletions,
 		Model:        "test-model",
-		TokenIDs:     []int{1, 32000, 32000, 32000, 2345},
+		TokenIDs:     []uint32{1, 32000, 32000, 32000, 2345},
 		Body: map[string]any{
 			"model":  "test-model",
 			"stream": false,
@@ -399,7 +636,7 @@ func TestPrefillStep_ResponsesFormat(t *testing.T) {
 		RequestID:    "req-responses",
 		OriginalPath: reqcommon.PathResponses,
 		Model:        "test-model",
-		TokenIDs:     []int{1, 2345},
+		TokenIDs:     []uint32{1, 2345},
 		Body: map[string]any{
 			"model":             "test-model",
 			"input":             "hello",
@@ -504,9 +741,11 @@ func TestPrefillStep_MessagesFormat(t *testing.T) {
 	if _, ok := prefillBody["max_completion_tokens"]; ok {
 		t.Fatalf("messages request carries max_completion_tokens=%v", prefillBody["max_completion_tokens"])
 	}
-	// vLLM rejects thinking.budget_tokens >= max_tokens unless the request is a
-	// remote-decode prefill, so the prefill keeps the client's thinking only
-	// alongside do_remote_decode.
+	// An enabled thinking is dropped from the one-token leg (see CapSingleToken);
+	// kv_transfer_params still marks the leg as a remote-decode prefill.
+	if thinking, ok := prefillBody["thinking"]; ok {
+		t.Fatalf("messages prefill carries thinking=%v", thinking)
+	}
 	kvParams, ok := prefillBody["kv_transfer_params"].(map[string]any)
 	if !ok || kvParams["do_remote_decode"] != true {
 		t.Fatalf("expected kv_transfer_params with do_remote_decode=true, got %v", prefillBody["kv_transfer_params"])
@@ -677,21 +916,21 @@ func TestPrefillStep_ChatCompletionsFormat_StripsClientMinTokens(t *testing.T) {
 func TestSharedStorage_OmitsECTransferParams_InPrefillBody(t *testing.T) {
 	cases := []struct {
 		name         string
-		useOpenAI    bool
+		workerFormat string
 		originalPath string
 		body         map[string]any
 	}{
 		{
 			name:         "ChatCompletions",
-			useOpenAI:    true,
+			workerFormat: config.WorkerFormatPassthrough,
 			originalPath: reqcommon.PathChatCompletions,
 			body: map[string]any{
 				"model":    "m",
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 		},
-		{name: "Completions", useOpenAI: true, originalPath: reqcommon.PathCompletions},
-		{name: "Generate", useOpenAI: false, originalPath: reqcommon.PathChatCompletions},
+		{name: "Completions", workerFormat: config.WorkerFormatPassthrough, originalPath: reqcommon.PathCompletions},
+		{name: "Generate", workerFormat: config.WorkerFormatTokens, originalPath: reqcommon.PathChatCompletions},
 	}
 
 	for _, tc := range cases {
@@ -704,8 +943,8 @@ func TestSharedStorage_OmitsECTransferParams_InPrefillBody(t *testing.T) {
 			defer server.Close()
 
 			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-				"use_openai_format": tc.useOpenAI,
-				ParamECConnector:    ec.SharedStorage,
+				config.ParamWorkerFormat: tc.workerFormat,
+				ParamECConnector:         ec.SharedStorage,
 			})
 			if err != nil {
 				t.Fatalf("NewPrefillStep: %v", err)
@@ -715,7 +954,7 @@ func TestSharedStorage_OmitsECTransferParams_InPrefillBody(t *testing.T) {
 				RequestID:        "req",
 				OriginalPath:     tc.originalPath,
 				Model:            "m",
-				TokenIDs:         []int{1, 2, 3},
+				TokenIDs:         []uint32{1, 2, 3},
 				Body:             tc.body,
 				KVTransferParams: make(map[string]any),
 			}
@@ -749,8 +988,8 @@ func TestPrefillStep_ConflictingECParams_RejectsRequest(t *testing.T) {
 	defer server.Close()
 
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -759,7 +998,7 @@ func TestPrefillStep_ConflictingECParams_RejectsRequest(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID: "req-conflict",
 		Model:     "test-model",
-		TokenIDs:  []int{1, 2345},
+		TokenIDs:  []uint32{1, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "hash-a", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
 		},
@@ -778,7 +1017,7 @@ func TestPrefillStep_ConflictingECParams_RejectsRequest(t *testing.T) {
 	}
 }
 
-// TestPrefillStep_CapturesPeerTopologyHeader verifies that the x-peer-topology
+// TestPrefillStep_CapturesPeerTopologyHeader verifies that the x-llm-d-peer-topology
 // response header set by the prefill EPP's topology-stamp-handler is captured
 // into reqCtx.PeerTopology for later forwarding to the decode request.
 func TestPrefillStep_CapturesPeerTopologyHeader(t *testing.T) {
@@ -799,7 +1038,7 @@ func TestPrefillStep_CapturesPeerTopologyHeader(t *testing.T) {
 		RequestID:        "req-1",
 		Model:            "test",
 		OriginalPath:     reqcommon.PathVLLMGenerate,
-		TokenIDs:         []int{1, 2345},
+		TokenIDs:         []uint32{1, 2345},
 		KVTransferParams: make(map[string]any),
 	}
 
@@ -808,6 +1047,65 @@ func TestPrefillStep_CapturesPeerTopologyHeader(t *testing.T) {
 	}
 	if got, want := reqCtx.PeerTopology, "host=node12,zone=us-east1-a"; got != want {
 		t.Fatalf("reqCtx.PeerTopology = %q, want %q", got, want)
+	}
+}
+
+// runPrefillWithP2PAddress runs the prefill step against a gateway whose
+// response carries p2pAddress on the prefill P2P header, or no header when
+// p2pAddress is empty.
+func runPrefillWithP2PAddress(t *testing.T, connector, p2pAddress string) (*pipeline.RequestContext, error) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if p2pAddress != "" {
+			w.Header().Set(routing.KVCachePrefillHeader, p2pAddress)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer server.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
+	params := map[string]any{}
+	if connector != "" {
+		params[ParamKVConnector] = connector
+	}
+	step, err := NewPrefillStep(gwClient, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-1",
+		Model:            "test",
+		OriginalPath:     reqcommon.PathVLLMGenerate,
+		TokenIDs:         []uint32{1, 2345},
+		KVTransferParams: make(map[string]any),
+	}
+	return reqCtx, step.Execute(context.Background(), reqCtx)
+}
+
+// A connector that reads the prefill response (kv-offloading) gets the
+// header, and its error fails the request before decode is sent.
+func TestPrefillStep_ReadsPrefillResponseForConnector(t *testing.T) {
+	reqCtx, err := runPrefillWithP2PAddress(t, kv.Offloading, "10.0.0.7:7779")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := reqCtx.PrefillPeer; p == nil || p.Host != "10.0.0.7" || p.Port != 7779 {
+		t.Fatalf("read %+v, want 10.0.0.7:7779", p)
+	}
+
+	if _, err := runPrefillWithP2PAddress(t, kv.Offloading, ""); err == nil {
+		t.Fatal("expected error without the prefill response header")
+	}
+}
+
+// Other connectors never read the header, malformed or not.
+func TestPrefillStep_OtherConnectors_IgnorePrefillResponseHeaders(t *testing.T) {
+	reqCtx, err := runPrefillWithP2PAddress(t, kv.NIXL, "10.0.0.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqCtx.PrefillPeer != nil {
+		t.Fatalf("read %+v, want nil", reqCtx.PrefillPeer)
 	}
 }
 
@@ -826,7 +1124,7 @@ func TestPrefillStep_GatewayError(t *testing.T) {
 		RequestID:    "req-1",
 		Model:        "test",
 		OriginalPath: reqcommon.PathVLLMGenerate,
-		TokenIDs:     []int{1, 2345},
+		TokenIDs:     []uint32{1, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "h1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
 		},
@@ -898,9 +1196,9 @@ func TestPrefillStep_CoercesInvalidKVTransferParams(t *testing.T) {
 			defer server.Close()
 
 			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-				"use_openai_format": false,
-				ParamKVConnector:    tc.kvConn,
-				ParamECConnector:    ec.NIXL,
+				config.ParamWorkerFormat: config.WorkerFormatTokens,
+				ParamKVConnector:         tc.kvConn,
+				ParamECConnector:         ec.NIXL,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -912,7 +1210,7 @@ func TestPrefillStep_CoercesInvalidKVTransferParams(t *testing.T) {
 			reqCtx := &pipeline.RequestContext{
 				RequestID:        "req-1",
 				Model:            "test-model",
-				TokenIDs:         []int{1, 2345},
+				TokenIDs:         []uint32{1, 2345},
 				KVTransferParams: make(map[string]any),
 			}
 
@@ -940,9 +1238,9 @@ func TestPrefillStep_DebugRequestRecord(t *testing.T) {
 	defer server.Close()
 
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		"use_openai_format": false,
-		ParamKVConnector:    kv.SharedStorage,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamKVConnector:         kv.SharedStorage,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -952,7 +1250,7 @@ func TestPrefillStep_DebugRequestRecord(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID:        "req-1",
 		Model:            "test-model",
-		TokenIDs:         []int{1, 2345},
+		TokenIDs:         []uint32{1, 2345},
 		KVTransferParams: make(map[string]any),
 		OriginalHeaders:  http.Header{"Authorization": {"Bearer secret"}},
 	}
@@ -984,4 +1282,112 @@ func countLogMsgs(infos []capturedLog, substr string) int {
 		}
 	}
 	return n
+}
+
+// TestPrefillStep_FreshBodyForwardsCacheSaltAndPriority covers the formats
+// whose prefill body is built from RequestContext rather than cloned:
+// vLLM salts the first block hash with cache_salt, so a prefill without it
+// shares cache blocks with unsalted requests.
+func TestPrefillStep_FreshBodyForwardsCacheSaltAndPriority(t *testing.T) {
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		format reqcommon.APIType
+		body   map[string]any
+	}{
+		{"completions with salt and priority", reqcommon.APITypeCompletions, map[string]any{"prompt": "hi", reqcommon.FieldCacheSalt: "s", reqcommon.FieldPriority: -5}},
+		{"generate with salt and priority", reqcommon.APITypeVLLMGenerate, map[string]any{reqcommon.FieldCacheSalt: "s", reqcommon.FieldPriority: -5}},
+		{"completions without salt or priority", reqcommon.APITypeCompletions, map[string]any{"prompt": "hi"}},
+		{"generate without salt or priority", reqcommon.APITypeVLLMGenerate, map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-salt",
+				Model:            "test",
+				TokenIDs:         []uint32{1, 2},
+				Body:             tc.body,
+				KVTransferParams: make(map[string]any),
+			}
+			body, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, tc.format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{reqcommon.FieldCacheSalt, reqcommon.FieldPriority} {
+				want, inClient := tc.body[field]
+				got, inPrefill := body[field]
+				if inClient != inPrefill || got != want {
+					t.Errorf("%s: prefill has %v (present=%v), client sent %v (present=%v)", field, got, inPrefill, want, inClient)
+				}
+			}
+		})
+	}
+}
+
+// With forward_prompt_token_ids set, chat-shaped prefill requests in the
+// OpenAI format carry the rendered token IDs in
+// kv_transfer_params.prompt_token_ids next to the connector's fields.
+// Multimodal, echo, unrendered and non-chat requests, and requests with the
+// parameter unset, carry none.
+func TestPrefillStep_PromptTokenIDsInKVParams(t *testing.T) {
+	for _, tc := range promptTokenIDsCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&sent)
+				_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+			}))
+			defer server.Close()
+
+			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:      tc.path,
+				TokenIDs:          tc.tokens,
+				MultimodalEntries: tc.entries,
+				Body:              map[string]any{"model": testModelName},
+			}
+			maps.Copy(reqCtx.Body, tc.extra)
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatal(err)
+			}
+			kvParams, _ := sent[reqcommon.FieldKVTransferParams].(map[string]any)
+			got, ok := kvParams[reqcommon.FieldPromptTokenIDs]
+			if ok != tc.want {
+				t.Fatalf("prompt_token_ids present = %v, want %v (params %v)", ok, tc.want, kvParams)
+			}
+			if tc.want && fmt.Sprint(got) != fmt.Sprint(tc.tokens) {
+				t.Fatalf("prompt_token_ids = %v, want %v", got, tc.tokens)
+			}
+			if kvParams[reqcommon.FieldDoRemoteDecode] != true {
+				t.Fatalf("do_remote_decode = %v, want true", kvParams[reqcommon.FieldDoRemoteDecode])
+			}
+			if _, onClientBody := reqCtx.Body[reqcommon.FieldKVTransferParams]; onClientBody {
+				t.Fatal("prefill must not write kv_transfer_params to reqCtx.Body")
+			}
+		})
+	}
+}
+
+func TestPrefillStep_ForwardPromptTokenIDs_RejectsInvalidParams(t *testing.T) {
+	tests := []struct {
+		name   string
+		params map[string]any
+	}{
+		{name: "non_bool", params: map[string]any{ParamForwardPromptTokenIDs: "yes"}},
+		{name: "tokens_in_format", params: map[string]any{ParamForwardPromptTokenIDs: true, config.ParamWorkerFormat: config.WorkerFormatTokens}},
+		{name: "deprecated_tokens_in_format", params: map[string]any{ParamForwardPromptTokenIDs: true, config.ParamUseOpenAIFormat: false}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), tc.params); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
 }

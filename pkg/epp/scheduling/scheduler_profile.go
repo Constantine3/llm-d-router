@@ -20,7 +20,6 @@ package scheduling
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,7 +29,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
-	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -56,9 +54,16 @@ func NewSchedulerProfile() *SchedulerProfile {
 
 // SchedulerProfile provides a profile configuration for the scheduler which influence routing decisions.
 type SchedulerProfile struct {
+	name    string
 	filters []fwksched.Filter
 	scorers []*WeightedScorer
 	picker  fwksched.Picker
+}
+
+// WithName sets the profile name that labels the profile's scheduler metrics.
+func (p *SchedulerProfile) WithName(name string) *SchedulerProfile {
+	p.name = name
+	return p
 }
 
 // WithFilters sets the given filter plugins as the Filter plugins.
@@ -161,7 +166,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 		debug.Info("Before running filter plugins", "endpoints", filteredEndpoints)
 	}
 
-	ctx, span := tracing.Tracer(TracerScope).Start(ctx, "filter_endpoints",
+	ctx, span := tracing.Tracer(TracerScope).Start(ctx, semconv.LLMDEPPSpanFilterEndpoints,
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)
 	defer span.End()
@@ -183,9 +188,15 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 		// surfaces in production. Producers run under executePluginsAsDAG, which
 		// does fail the request on one.
 		scopedRequest, scoped, _ := datalayer.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
+		candidates := len(filteredEndpoints)
 		before := time.Now()
 		filteredEndpoints = datalayer.Unscope(filter.Filter(ctx, scopedRequest, scoped))
 		metrics.RecordPluginProcessingLatency(filterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+		// A counter panics on a negative Add, and a filter may return more
+		// endpoints than it received.
+		if eliminated := candidates - len(filteredEndpoints); eliminated > 0 {
+			metrics.RecordSchedulerFilterEliminated(p.name, typedName.Type, typedName.Name, eliminated)
+		}
 		if debugEnabled {
 			debug.Info("Completed running filter plugin successfully", "plugin", typedName, "endpoints", filteredEndpoints)
 		}
@@ -228,7 +239,7 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 	// The tracer is resolved once and threaded into runScorer so the per-scorer
 	// spans reuse it rather than rebuilding instrumentation options per scorer.
 	tracer := tracing.Tracer(TracerScope)
-	ctx, span := tracer.Start(ctx, "scoring", internalSpanKind)
+	ctx, span := tracer.Start(ctx, semconv.LLMDEPPSpanScoring, internalSpanKind)
 	defer span.End()
 	// On the default (tracing-disabled) path Start returns a non-recording span;
 	// skip all attribute and child-span construction so the scoring hot path
@@ -354,19 +365,25 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, request *fwksche
 	n := len(weightedScorePerEndpoint)
 	storage := make([]fwksched.ScoredEndpoint, n)
 	scoredEndpoints := make([]*fwksched.ScoredEndpoint, n)
+	endpoints := make([]fwksched.Endpoint, n)
 	i := 0
 	for endpoint, score := range weightedScorePerEndpoint {
-		storage[i] = fwksched.ScoredEndpoint{Endpoint: endpoint, Score: score}
+		endpoints[i] = endpoint
+		storage[i].Score = score
 		scoredEndpoints[i] = &storage[i]
 		i++
 	}
-	if rt := hosting.From(ctx); rt.Hosted() {
-		// Map iteration order is the tie order pickers see. A hosted runtime replaces it with a
-		// seeded shuffle of a sorted order, which is uniformly random and reproducible.
-		slices.SortFunc(scoredEndpoints, func(a, b *fwksched.ScoredEndpoint) int {
-			return strings.Compare(a.GetMetadata().ID.String(), b.GetMetadata().ID.String())
-		})
-		rt.Rand("scheduler-map-order").Shuffle(n, func(a, b int) { scoredEndpoints[a], scoredEndpoints[b] = scoredEndpoints[b], scoredEndpoints[a] })
+	// The picker sees each candidate through a scope until it returns; storage
+	// is then restored in place, so ScoredCandidates and any target pointing
+	// into storage carry the underlying endpoint. Violations dropped: Pick has
+	// no error return, see runFilterPlugins.
+	// TODO(v1.1.0-hosting): under a hosted runtime, sort scoredEndpoints by ID and shuffle with
+	// rt.Rand("scheduler-map-order") before the picker (v1.0.0-blis.7
+	// pkg/epp/scheduling/scheduler_profile.go:23,33,363-370); v1.1.0 builds endpoints and storage in
+	// parallel, so permute them together.
+	scoped, _ := datalayer.Scope(logger, pickerExtensionPoint, p.picker, endpoints)
+	for i := range storage {
+		storage[i].Endpoint = scoped[i]
 	}
 	typedName := p.picker.TypedName()
 	debug := logger.V(logutil.DEBUG)
@@ -375,10 +392,10 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, request *fwksche
 		verbose.Info("Running picker plugin", "plugin", typedName)
 	}
 	if debugEnabled {
-		debug.Info("Candidate pods for picking", "endpoints-weighted-score", scoredEndpoints)
+		debug.Info("Candidate pods for picking", "endpoints-weighted-score", fwksched.EndpointScores(scoredEndpoints))
 	}
 
-	ctx, span := tracing.Tracer(TracerScope).Start(ctx, "pick_endpoints",
+	ctx, span := tracing.Tracer(TracerScope).Start(ctx, semconv.LLMDEPPSpanPickEndpoints,
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)
 	defer span.End()
@@ -402,15 +419,26 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, request *fwksche
 	before := time.Now()
 	result := p.picker.Pick(ctx, scoredEndpoints)
 	metrics.RecordPluginProcessingLatency(pickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	for i := range storage {
+		storage[i].Endpoint = endpoints[i]
+	}
 	if debugEnabled {
 		debug.Info("Completed running picker plugin successfully", "plugin", typedName, "result", result)
 	}
 
 	if result != nil {
+		result.TargetEndpoints = datalayer.Unscope(result.TargetEndpoints)
 		// Record the complete candidate set, which pickers narrow to their
 		// selection. Pickers reorder and truncate the pointer slice, never the
 		// backing array, so storage still holds every scored candidate.
 		result.ScoredCandidates = storage
+		if span.IsRecording() && len(result.TargetEndpoints) > 0 {
+			targets := make([]string, len(result.TargetEndpoints))
+			for i, ep := range result.TargetEndpoints {
+				targets[i] = ep.GetMetadata().ID.String()
+			}
+			span.SetAttributes(semconv.LLMDEPPPickerTargetEndpoints(targets))
+		}
 	}
 
 	return result
